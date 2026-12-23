@@ -330,7 +330,7 @@ gate_rows_x86_pci_row() {
         local log="$CI_LOG_DIR/x86-${tag}.log" kimg="$CI_LOG_DIR/kernel-x86-${tag}" dimg="$CI_LOG_DIR/disk-x86-${tag}.img"
         local -a app=(-append "canary=record-telemetry-event"); [ "$mode" = stale ] && app=(-append "canary=record-stale,record-telemetry-event")
         x86_kbuild "captest-row" "$kimg" || { bad; echo "      make x86_64 X86_64_SELECT=captest-row did not build"; return; }
-        logged make $AZOS_OUT/build/disk-x86_64-captest.img && cp $AZOS_OUT/build/disk-x86_64-captest.img "$dimg" \
+        logged make $AZOS_OUT/build/disk-x86_64-captest.img $(x86_cell "") && cp $AZOS_OUT/build/disk-x86_64-captest.img "$dimg" \
             || { bad; echo "      $AZOS_OUT/build/disk-x86_64-captest.img did not build"; return; }
         par_ready
         x86_qemu "$kimg" "$log" 180 '\[logd\] two periods on the volume|KERNEL PANIC|\[X86-TRAP\]' -smp 4 ${app[@]+"${app[@]}"} \
@@ -1208,7 +1208,7 @@ gate_rows_x86_lxrt_row() {
         mkdir -p "$CI_LOG_DIR"
         local log="$CI_LOG_DIR/x86-lxrt.log" kimg="$CI_LOG_DIR/kernel-x86-lxrt" disk="$CI_LOG_DIR/disk-x86-lxrt.img"
         local def="$CI_LOG_DIR/x86-lxrt.defconfig" X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-lxrt.elf X86_KBUILD_ARGS
-        { cat config/defconfigs/${GATE_LX_DEFC_X86}.config; echo "CONFIG_PERSONALITY_LINUX_RUNTIME=y"; } >"$def"
+        { cat $GATE_CELLS/${GATE_LX_DEFC_X86}.config; echo "CONFIG_PERSONALITY_LINUX_RUNTIME=y"; } >"$def"
         X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-lxrt.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-lxrt X86_64_IMG=$X86_KBUILD_OUT"
         # The runtime is embedded in the kernel (`include_bytes!`): built first.
         logged make $X86_KBUILD_ARGS "$AZOS_OUT/build/x86_64/linux_rt.elf" \
@@ -1263,6 +1263,7 @@ gate_rows_x86_lxrt_row() {
         bad; echo "      $why"; echo "      log kept: $log"
     }
     par "x86_64 linux: hosted by the ring-3 runtime" x86_lxrt_row
+    DMA_PAGE_CHECK="ioport: a DMA page register stays refused without an IOMMU"
     x86_autorun_row() { # x86_autorun_row <abitest|ipctest|canary>
         local which="$1" label tag disk_t stop
         case "$which" in
@@ -1276,7 +1277,8 @@ gate_rows_x86_lxrt_row() {
                      stop='ABITEST\] [0-9]+ check\(s\) run' ;;
             sysabicanary) label="x86_64 abitest sysabi canary"; disk_t=$AZOS_OUT/build/disk-x86_64-abitest.img
                      stop='ABITEST\] [0-9]+ check\(s\) run' ;;
-            foreigncanary) label="x86_64 abitest foreign regs canary"; disk_t=$AZOS_OUT/build/disk-x86_64-abitest.img
+            foreigncanary|dmapagecanary) label="x86_64 abitest foreign regs canary"; disk_t=$AZOS_OUT/build/disk-x86_64-abitest.img
+                     [ "$which" = dmapagecanary ] && label="x86_64 abitest DMA page port canary"
                      stop='ABITEST\] [0-9]+ check\(s\) run' ;;
             udpcanary) label="x86_64 abitest udp empty canary"; disk_t=$AZOS_OUT/build/disk-x86_64-abitest.img
                      stop='ABITEST\] [0-9]+ check\(s\) run' ;;
@@ -1302,14 +1304,14 @@ gate_rows_x86_lxrt_row() {
             local def="$CI_LOG_DIR/x86-$which-mask.defconfig" X86_KBUILD_ARGS X86_KBUILD_OUT
             local mask_features=""
             [ "$which" = captest ] && mask_features=captest-row
-            cap_mask_cfg "config/defconfigs/$(gate_defc x86 "$mask_features").config" "$def" || { bad; return; }
+            cap_mask_cfg "$GATE_CELLS/$(gate_defc x86 "$mask_features").config" "$def" || { bad; return; }
             X86_KBUILD_OUT="$AZOS_OUT/build/kernel-x86_64-$which-mask.elf"
             X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-$which-mask.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-$which-mask X86_64_IMG=$X86_KBUILD_OUT"
         fi
         if [ "${2:-}" = groups ]; then
             label="$label server groups"
             local def="$CI_LOG_DIR/x86-$which-group.defconfig" X86_KBUILD_ARGS X86_KBUILD_OUT
-            ipc_group_cfg "config/defconfigs/$(gate_defc x86 "").config" "$def" || { bad; return; }
+            ipc_group_cfg "$GATE_CELLS/$(gate_defc x86 "").config" "$def" || { bad; return; }
             X86_KBUILD_OUT="$AZOS_OUT/build/kernel-x86_64-$which-group.elf"
             X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-$which-group.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-$which-group X86_64_IMG=$X86_KBUILD_OUT"
         fi
@@ -1318,7 +1320,7 @@ gate_rows_x86_lxrt_row() {
         # without SHA-NI, so the vDSO bit must follow CPUID, not a constant.
         [ "$which" = hwcapcanary ] && app=(-cpu max,-sha-ni)
         # The later `-smp` wins too: captest's row is pinned to CPU 3.
-        case "$which" in captest|captestcanary) app=(-smp 4) ;; framecanary) app=(-smp 4 -append canary=frame-blank) ;; esac
+        case "$which" in captest|captestcanary) app=(-smp 4) ;; framecanary) app=(-smp 4 -append canary=frame-blank) ;; dmapagecanary) app=(-append canary=dma-ring3-window-anyway) ;; esac
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -1350,6 +1352,13 @@ gate_rows_x86_lxrt_row() {
         if [ "$which" = udpcanary ]; then udp_empty_canary_judge "$log"; return; fi
         if [ "$which" = framecanary ]; then ok; captest_canary_verdict "x86_64 frame reaches ring 3 canary" "$log" "${CAPTEST_FRAME_CANARY[@]}"; return; fi
         case "$which" in
+            dmapagecanary)
+                # The policy says yes: the child opens port 0x80, and that check alone fails.
+                fail_lines="$(grep -a "\[ABITEST\]  FAIL  " "$log" | sed "s/^\[ABITEST\]  FAIL  //")"
+                if ! grep -aqE "\[ABITEST\] [0-9]+ check\(s\) run" "$log"; then why="abitest never printed its own summary line"
+                elif [ "$(printf '%s\n' "$fail_lines" | grep -c .)" -ne 1 ] || ! printf '%s\n' "$fail_lines" | qgrep -qF "$DMA_PAGE_CHECK"; then
+                    why="not the refusal of port 0x80 alone: $(printf '%s\n' "$fail_lines" | sed -n 1,4p | tr '\n' ';')"
+                fi ;;
             canary)
                 if ! grep -aqF "[AUTORUN] REFUSED: /fat/ABITEST.ELF" "$log"; then why="autorun did not refuse the altered ABITEST.ELF"
                 elif grep -aqF "[ABITEST]" "$log"; then why="the altered ABITEST.ELF ran"
@@ -1402,6 +1411,10 @@ gate_rows_x86_lxrt_row() {
         esac
         if [ "$which" = abitest ] && [ -z "$why" ]; then
             why="$(thread_object_verdict "$log" x86_64)"
+            # Without the row's request the check would pass on a port nobody asked for.
+            [ -n "$why" ] || { grep -aqF "[ABITEST]   ok   $DMA_PAGE_CHECK" "$log" \
+                && grep -aqE '\[CAP-SEED\] REFUSED kind=Device target=ioport\.128\.1 ' "$log"; } \
+                || why="the kernel did not refuse the row's request for port 0x80"
         fi
         # The vDSO hwcap word (x86_64 arm): what `-cpu max` must publish
         # (TCG, QEMU 11: AVX2, AES, SHA-NI, RDRAND, RDSEED among others;
@@ -1446,6 +1459,7 @@ gate_rows_x86_64_abitest_canaries() {
     par "x86_64 image digest canary" x86_autorun_row canary
     par "x86_64 abitest hwcap canary, -sha-ni" x86_autorun_row hwcapcanary
     par "x86_64 abitest sysabi canary" x86_autorun_row sysabicanary
+    par "x86_64 abitest DMA page port canary" x86_autorun_row dmapagecanary
 } # gate rows
 
 # gate-slot: x86_user_shell_row 90

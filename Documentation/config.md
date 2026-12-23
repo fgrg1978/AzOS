@@ -353,6 +353,29 @@ The IPv4 address is one of them: `net_ip`, `net_mask` and `net_gateway`, or a le
 built-in `net_ip` is 10.0.2.15, and the `CONFIG.INI` of a built image repeats it. With `dhcp=1` that value only
 stands in until the lease ([network](network.md)), so a machine whose fixed address is 10.0.2.15 needs `dhcp=0`.
 
+**Keys that protect.** A person's stop and its watchers depend on seven keys of `CONFIG.INI`:
+
+| Key | Takes | Absent |
+|---|---|---|
+| `estop_gpio_pin` | 0 to 63, or 255 for no button | 255 |
+| `watchdog_ms` | 100 to 60000 | 500 |
+| `net_ip`, `net_gateway` | a dotted address | the value in force |
+| `net_mask` | a dotted mask, ones then zeros | the value in force |
+| `dhcp` | 0 or 1 | 0 |
+| `sched_hz` | a number; one outside `SCHED_HZ_FLOOR` to `SCHED_HZ` runs at `SCHED_HZ` | the rate in force |
+
+A value may have blanks around it and a `#` comment after it. Anything else in one of these keys (no value, a word, a
+number out of range or cut, a line past the size of the table) is not taken for an absent key. The value in force
+stays. `config set` answers `Invalid`. A boot that finds one in the signed file names the key on the console, starts with
+the e-stop latched and records it (`SAFETY_ESTOP`, action 27). For `net_ip`, `net_mask`, `net_gateway` and `dhcp` it latches only in a build
+whose stop comes in by the network (`ESTOP_INGRESS_ETH`, `ESTOP_INGRESS_UDP`). The boot latches in the same way when the
+file is refused for a repeated key and names one of them, when no kill switch reads the `estop_gpio_pin` that is set, and when the signed
+topology (the fence's position sources, the battery rows, the safe states) is refused on a device that accepted one before.
+The operator's signed release lifts the latch, which outlives a restart: correcting the file alone does not. With no `[operator]`
+key in force, because the topology has none or was refused, nobody can release it. The boot says so, and it takes a signed
+topology with that key. The thresholds of the fence, of the receiver's link and kill
+channel and of the battery's cell voltage are Kconfig options, which the build checks.
+
 ## Adding an option
 
 Source: `tools/build/kconfig_to_cargo.py`, `tools/lint/kconfig_lint.py`, `crates/core/limits/build.rs`.

@@ -774,6 +774,25 @@ pub extern "C" fn _start() -> ! {
                      rc(sys::fs::unlink_at(root, sys::cstr!(b"fat/HERMF.TXT"))), 0);
         expect_errno(b"unlink(/fat/HERMF.TXT) again -> -ENOENT",
                      rc(sys::fs::unlink_at(root, sys::cstr!(b"fat/HERMF.TXT"))), E_NOENT);
+        // A handle taken read-only is judged by its own rights. The write tree of the row covers the same names and
+        // does not widen it; asked for, the write comes from that tree.
+        if azos_limits::FS_SUBDIR_CAPS {
+            use azos_abi::cap::CapPerms;
+            let dir = |rights| sys::fs::subdir(root, sys::cstr!(b"fat/HERMD"), rights);
+            match (dir(CapPerms::READ), dir(CapPerms::RW)) {
+                (Ok(ro), Ok(rw)) => {
+                    expect_errno(b"mkdir(HERMD/A) through a read-only directory: refused",
+                                 rc(sys::fs::mkdir_at(ro.as_ref(), sys::cstr!(b"A"))), E_ACCES);
+                    expect_errno(b"create(HERMD/B.TXT) through a read-only directory: refused",
+                                 rc(sys::fs::open_at(ro.as_ref(), sys::cstr!(b"B.TXT"), sys::OpenFlags::WRITE | sys::OpenFlags::CREATE).map(drop)), E_CAPPERMS);
+                    expect_errno(b"mkdir(HERMD/A) through a read-write directory", rc(sys::fs::mkdir_at(rw.as_ref(), sys::cstr!(b"A"))), 0);
+                    expect_errno(b"rmdir(HERMD/A) through a read-only directory: refused",
+                                 rc(sys::fs::rmdir_at(ro.as_ref(), sys::cstr!(b"A"))), E_ACCES);
+                    expect_errno(b"rmdir(HERMD/A) through a read-write directory", rc(sys::fs::rmdir_at(rw.as_ref(), sys::cstr!(b"A"))), 0);
+                }
+                (ro, rw) => report(b"subdir(/fat/HERMD) read-only and read-write", false, isize::from(ro.is_ok()) + 2 * isize::from(rw.is_ok())),
+            }
+        }
         expect_errno(b"rmdir(/fat/HERMD) -> 0 [FAT32]",
                      rc(sys::fs::rmdir_at(root, sys::cstr!(b"fat/HERMD"))), 0);
     }

@@ -67,3 +67,4 @@ topology	34	task keys cpu_max_us and cpu_period_us (TaskSpec, set_last_task_cpu_
 topology	35	L2: module and device contracts, IRQ time and removal of take_row, topology floor and launch changes (+27 -1 ~11)
 topology	36	level 36: the BusyBox row and image name leave the built-in topology (+0 -2 ~2)
 topology	37	L2 block 3: arch_api 9, devif 20, topology 37 raised in source; time adds (+4 -0 ~2)
+topology	38	one more test row; the ioport test asks for another port (+2 -0 ~3)

@@ -351,6 +351,18 @@ fn egress_stands(tid: u32, level: u8) -> bool {
     cfg!(feature = "egress-level-cache-canary") || egress_level_of(tid) <= level
 }
 
+/// `owner` sends off the node and no gate was asked.
+fn note_gate_unset(owner: u32) {
+    if !cfg!(feature = "egress-gate-unset-silent-canary") {
+        azos_decision::record(
+            azos_decision::Rule::EnvelopeEgress,
+            azos_decision::Verdict::Admit,
+            owner,
+            [0, 0, EGRESS_GATE_UNSET],
+        );
+    }
+}
+
 /// Whose envelopes the next packet to `to` is still to be shown to. `None` when nobody is asked: no gate, only the kernel, or the destination was already cleared for the owner and the caller. -1 when `u` names no socket.
 fn egress_due(u: Use, to: [u8; 16]) -> Result<Option<Due>, i32> {
     // Gate canary (host suites only): no envelope check, every packet goes.
@@ -372,14 +384,7 @@ fn egress_due(u: Use, to: [u8; 16]) -> Result<Option<Due>, i32> {
             first.then_some(s.owner)
         };
         if let Some(owner) = owner {
-            if !cfg!(feature = "egress-gate-unset-silent-canary") {
-                azos_decision::record(
-                    azos_decision::Rule::EnvelopeEgress,
-                    azos_decision::Verdict::Admit,
-                    owner,
-                    [0, 0, EGRESS_GATE_UNSET],
-                );
-            }
+            note_gate_unset(owner);
         }
         return Ok(None);
     }
@@ -484,6 +489,37 @@ fn egress_admitted(u: Use, to: &WireAddr) -> Result<(), i32> {
     match to {
         WireAddr::V4(a) => egress_admitted_v4(u, a),
         WireAddr::V6(a) => egress_admitted_v6(u, a),
+    }
+}
+
+/// A program's question to a name server, which the stack sends in the program's place: held to its egress envelope as a datagram it sends to that server is.
+pub struct QueryPass {
+    by: u32,
+    /// The server the gate admitted, and the level it was asked at.
+    cleared: Option<([u8; 4], u8)>,
+}
+
+impl QueryPass {
+    /// `by`: the process that asks.
+    pub const fn new(by: u32) -> QueryPass {
+        QueryPass { by, cleared: None }
+    }
+
+    /// May the question go to `server` now? The gate is asked once, and again for another server or a tighter level.
+    pub fn admits(&mut self, server: &[u8; 4]) -> bool {
+        let Some(by) = egress_task(self.by) else { return false };
+        let Some(class) = classify_v4(*server) else { return true };
+        if ip::iface_owning(server).is_some() || self.cleared.is_some_and(|(to, level)| to == *server && egress_stands(by, level)) {
+            return true;
+        }
+        let level = egress_level_of(by);
+        match EGRESS_GATE.get() {
+            Some(gate) if !gate(by, class, u32::from_be_bytes(*server), super::dns::DNS_SERVER_PORT) => return false,
+            Some(_) => {}
+            None => note_gate_unset(by),
+        }
+        self.cleared = Some((*server, level));
+        true
     }
 }
 

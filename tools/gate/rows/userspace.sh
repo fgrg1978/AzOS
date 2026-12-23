@@ -1337,6 +1337,36 @@ gate_rows_user_stacks_canary_row() {
     }
 } # gate rows
 
+# gate-slot: user_stacks_row 10
+gate_rows_user_stacks_row() {
+    user_stacks_row() { # user_stacks_row <label> <rv|arm|x86>
+        printf "  %-26s" "${1}..."
+        par_shared "user_stacks $2" || return 1
+        local imgs cfg out
+        case "$2" in
+            rv)  cfg="$PRIMARY_CONFIG" ;;
+            arm) cfg="$AARCH64_CONFIG" ;;
+            # The generic cell's x86_64 configuration, as `x86_kbuild` expands it.
+            x86) cfg="$AZOS_OUT/build/x86_64-$GATE_DEFC_X86.config"
+                 logged make -s X86_64_DEFCONFIG="$GATE_CELLS/$GATE_DEFC_X86.config" X86_64_KCONFIG="$cfg" "$cfg" \
+                     || { bad; echo "      no x86_64 configuration ($cfg)"; return; } ;;
+        esac
+        if ! imgs="$(user_stack_images "$2")"; then bad; echo "      the ring-3 images did not build (make $2 images)"; return; fi
+        if out="$(python3 "${REPO_ROOT}/tools/lint/user_stacks.py" --config "$cfg" $imgs 2>&1)"; then
+            ok
+        else
+            bad; echo "$out" | grep -a "^OVER\|UNBOUNDED\|rror\|rac" | sed 's/^/      /'
+        fi
+    }
+} # gate rows
+
+# gate-slot: user_stacks_row 30
+gate_rows_ring_3_stacks_riscv64() {
+    ci_row "ring-3 stacks: riscv64" user_stacks_row "ring-3 stacks: riscv64" rv
+    ci_row "ring-3 stacks: aarch64" user_stacks_row "ring-3 stacks: aarch64" arm
+    ci_row "ring-3 stacks: x86_64" user_stacks_row "ring-3 stacks: x86_64" x86
+} # gate rows
+
 # gate-slot: user_stacks_row 40
 gate_rows_ring_3_stacks_canary() {
     ci_row "ring-3 stacks: canary" user_stacks_canary_row "ring-3 stacks: canary"
@@ -1843,15 +1873,17 @@ args one 'two words'" 120 \
             "argc=3" "argv[0]=args" "argv[2]=two words" "sh: export: command not found"
         # The directory selected by `cd` is lent as the child's root. Shell
         # redirections and child operands name files relative to that directory.
-        # Without `cd`, the root's write trees cover neither relative name.
+        # Without `cd`, the root's write trees cover neither relative name. Lent
+        # read-only, the directory keeps the file a command tries to remove, which
+        # is the one copied after.
         USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: relative names beneath the place ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
             "mkdir -p /fat/RELD
 cd /fat/RELD
 echo abc > R.TXT
+jail /fat/RELD rm R.TXT
 cp R.TXT S.TXT
 cat S.TXT | wc
-cat S.TXT | tr a-z A-Z" 150 \
-            "1 1 4" "ABC"
+cat S.TXT | tr a-z A-Z" 150 "1 1 4" "ABC" "denied: no write tree of this row covers it"
         USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: relative names without a place canary ($ush_isa)" "$ush_isa" "$ush_feat" FAIL \
             "echo abc > R.TXT
 cp R.TXT S.TXT

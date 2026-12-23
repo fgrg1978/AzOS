@@ -2026,6 +2026,13 @@ pub fn mint_subtree(tid: u32, handle: CapHandle, resource: u32, rights: CapPerms
     }
 }
 
+/// Does `handle` of `tid` name a directory its topology row granted, not one that was minted or lent? A handle that is gone does not.
+pub fn is_granted_tree(tid: u32, handle: CapHandle) -> bool {
+    with_table(tid, |t| t.peek_raw(handle))
+        .flatten()
+        .is_some_and(|(_, _, r)| crate::file_cap::is_tree_resource(r) && !crate::file_cap::is_minted_resource(r))
+}
+
 /// Revoke everything derived from `handle` and keep the capability. The slot
 /// is cleared and granted again at the next generation, so warrants naming
 /// the old one dangle and the sweep revokes them. `NoSpace` when the freed

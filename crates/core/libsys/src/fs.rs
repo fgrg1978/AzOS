@@ -141,7 +141,7 @@ pub fn beneath_root(path: &[u8]) -> Result<(CapRef<'static, Dir>, &[u8]), FsErro
 }
 
 /// Open `name` under `dir` (`NODE_OPENAT`). `READ` and `WRITE` set rights; neither is `Invalid`.
-/// Write, create, or truncate needs a row tree with `WRITE` (`Cap(MissingPerms)`).
+/// Write, create, or truncate needs `WRITE` on `dir`, or, where the row granted `dir`, on another of the row's trees (`Cap(MissingPerms)`).
 /// `NotFound` for a missing name, `IsDir` for a directory, `Invalid` for an escape, `Cap`'s table full when no file can be open any more.
 #[inline(always)]
 pub fn open_at(dir: CapRef<'_, Dir>, name: &[u8], flags: OpenFlags) -> Result<Cap<File>, FsError> {
@@ -157,8 +157,8 @@ pub fn open_at(dir: CapRef<'_, Dir>, name: &[u8], flags: OpenFlags) -> Result<Ca
     }
 }
 
-/// Mint a `Cap<Dir>` for the strict subdirectory `name` of `dir` (`NODE_SUBDIR`), with `rights` a subset of `dir`'s.
-/// Caveats, deadline and revocation stay `dir`'s. Hand it to a child as `Role::Dir` and keep it until spawn answers.
+/// Mint a `Cap<Dir>` for the strict subdirectory `name` of `dir` (`NODE_SUBDIR`), with `rights` a subset of `dir`'s, or of those of
+/// another tree of the row that covers it, where the row granted `dir`. Caveats, deadline and revocation stay the source's. Hand it to a child as `Role::Dir` and keep it until spawn answers.
 /// Then `into_raw` on success, because the child owns the handle, or drop it if spawn refuses.
 #[inline(always)]
 pub fn subdir(dir: CapRef<'_, Dir>, name: &[u8], rights: CapPerms) -> Result<Cap<Dir>, FsError> {

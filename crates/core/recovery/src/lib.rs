@@ -489,7 +489,7 @@ fn apply_network_and_tick() {
     }
     azos_net::dhcp::configured_address(ip, mask, gw, azos_config::cfg_net_ip_stands_in());
 
-    let hz = azos_config::cfg_get_u32(b"sched_hz", 100);
+    let hz = azos_config::cfg_get_u32(b"sched_hz", azos_time::sched_hz_get() as u32);
     if hz >= 10 {
         azos_time::sched_hz_set(hz as u64);
     }

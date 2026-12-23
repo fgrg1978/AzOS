@@ -143,7 +143,7 @@ gate_rows_x86_tpm_crb_row() {
         [ "$expect" = FAIL ] && feats=tpm-crb-canary
         if [ "$expect" = REFUSE ] || [ "$expect" = ADVISORY ] || [ "$expect" = UNCHAINED ]; then
             local def="$CI_LOG_DIR/$tag.defconfig"
-            if [ "$expect" = ADVISORY ]; then cp "config/defconfigs/$(gate_defc x86 '').config" "$def" || { bad; return; }
+            if [ "$expect" = ADVISORY ]; then cp "$GATE_CELLS/$(gate_defc x86 '').config" "$def" || { bad; return; }
             else gate_hardened_defconfig "$(gate_defc x86 "")" "$def" || { bad; return; }; fi
             printf 'CONFIG_KEYSTORE_TPM_NV_PCRS=0x100\n' >> "$def"
             [ "$expect" = REFUSE ] && printf 'CONFIG_KEYSTORE_TPM_CHAIN=y\n' >> "$def"
@@ -201,7 +201,7 @@ gate_rows_x86_tpm_crb_row() {
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local def="$ROW_DIR/kaslr.defconfig" kimg="$ROW_DIR/kernel"
-        cp "config/defconfigs/$(gate_defc x86 '').config" "$def" || { bad; return; }
+        cp "$GATE_CELLS/$(gate_defc x86 '').config" "$def" || { bad; return; }
         printf 'CONFIG_KASLR_%s=y\n' "$([ "$mode" = slid ] && echo PROBE || echo NEVER)" >> "$def"
         local X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$ROW_DIR/kaslr.config"
         x86_kbuild "" "$kimg" || { bad; echo "      make x86_64 ($mode) did not build"; return; }
@@ -242,7 +242,7 @@ gate_rows_x86_tpm_crb_row() {
         kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
         [ "${#pin}" = 64 ] || { bad; echo "      no endorsement key name from swtpm: $pin"; return; }
         [ "$expect" = FAIL ] && pin="$(printf '%064d' 0 | tr 0 1)"
-        cp "config/defconfigs/$(gate_defc x86 '').config" "$def" || { bad; return; }
+        cp "$GATE_CELLS/$(gate_defc x86 '').config" "$def" || { bad; return; }
         printf 'CONFIG_KEYSTORE_TPM_EK_NAME="%s"\n' "$pin" >> "$def"
         local X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$ROW_DIR/ek.config"
         x86_kbuild "" "$kimg" || { bad; echo "      make x86_64 did not build"; return; }

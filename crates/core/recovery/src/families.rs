@@ -42,7 +42,7 @@ pub fn config_set(key: &[u8], val: &[u8]) -> i64 {
         return refused(Status::Denied);
     }
     if !azos_config::cfg_value_admitted(key, val) {
-        azos_records::kwarn!("[CFG] {} refused: below its floor", core::str::from_utf8(key).unwrap_or("?"));
+        azos_records::kwarn!("[CFG] {} refused: not a value it can take", core::str::from_utf8(key).unwrap_or("?"));
         return refused(Status::Invalid);
     }
     if write_config(|| azos_config::cfg_set(key, val)) {

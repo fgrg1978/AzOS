@@ -1180,6 +1180,12 @@ host_job host_canary_row "ip: forwarded options canary" net-tests forward-ip-opt
 # cleared, and for a connection a peer opened (socket.rs `egress_owner`, `socket_accept_owned`).
 host_job host_canary_row "envelope: level change canary" net-tests egress-level-cache-canary a_tighter_envelope_level_asks_the_gate_again
 host_job host_canary_row "envelope: stream sendto canary" net-tests sendto-stream-ungated-canary sendto_on_stream_asks_envelope
+# A name query is a program's egress (net_host.rs, dns.rs `resolve_for`).
+host_job mutant_row "net: query cache canary" query-cache-ungated
+host_job mutant_row "net: query second look canary" query-asked-once
+host_job mutant_row "net: query level canary" query-level-kept
+host_job mutant_row "net: query other server canary" query-server-kept
+host_job mutant_row "net: query one record canary" query-recorded-twice
 host_job host_canary_row "envelope: accept canary" net-tests accept-ungated-canary an_accepted_connection_is_held_to_the_owners_envelope
 } # gate rows
 
@@ -1331,7 +1337,7 @@ gate_rows_network_dhcp_lease() {
             AARCH64_CONFIG="$cfg" a64_kbuild "qemu" || { bad; echo "      the aarch64 kernel with ESTOP_INGRESS_UDP=y did not build"; return; } ;;
         x86)
             par_shared "x86_64 kernel estop-udp" || return
-            { cat "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_X86}.config"; printf '%s\n' CONFIG_ESTOP_INGRESS=y CONFIG_ESTOP_INGRESS_UDP=y; } >"$cfg"
+            { cat "$GATE_CELLS/${GATE_ROBOT_DEFC_X86}.config"; printf '%s\n' CONFIG_ESTOP_INGRESS=y CONFIG_ESTOP_INGRESS_UDP=y; } >"$cfg"
             logged make x86_64 X86_64_SELECT="" X86_64_DEFCONFIG="$cfg" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-estop-udp.config" \
                 X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-estop-udp" X86_64_IMG="$AZOS_OUT/build/kernel-x86_64-estop-udp.elf" \
                 || { bad; echo "      the x86_64 kernel with ESTOP_INGRESS_UDP=y did not build"; return; }
@@ -1503,7 +1509,7 @@ gate_rows_x86_panic_splice_row() {
         case "$isa" in
             rv) base="$ROBOT_PRIMARY_CONFIG" ;;
             arm) base="$ROBOT_AARCH64_CONFIG" ;;
-            x86) base="$REPO_ROOT/config/defconfigs/${GATE_ROBOT_DEFC_X86}.config" ;;
+            x86) base="$GATE_CELLS/${GATE_ROBOT_DEFC_X86}.config" ;;
         esac
         if [ "$isa" = x86 ]; then
             { cat "$base"; echo "CONFIG_PROFILER=y"; } >"$dir/backtrace.defconfig"

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Net` interface the kernel hosts (`net`): the resolver and the SNTP client's state. Both observe (`READ`). `resolve` sleeps in [`nap`] on the caller's stack while the lookup waits.
+//! The `Net` interface the kernel hosts (`net`): the resolver and the SNTP client's state. Both need `READ`. A question leaves the node, so `resolve` is also held to containment and to the caller's egress envelope. It sleeps in [`nap`] on the caller's stack while the lookup waits.
 
 use azos_abi::cap::CapPerms;
 use azos_devif::net::{FAMILY_V4, FAMILY_V6, NAME_MAX};
@@ -31,7 +31,7 @@ fn ntp_status() -> NtpStatus {
 pub struct Server(pub Caller);
 
 impl azos_devif::Net for Server {
-    /// The right, then the family and the name, then the lookup.
+    /// The right, then the family and the name, then whether the question may leave, then the lookup.
     fn resolve(&self, query: Query) -> Out<Address> {
         if let Err(refused) = self.0.gate::<Address>(CapPerms::READ) {
             return refused;
@@ -44,14 +44,17 @@ impl azos_devif::Net for Server {
         if n == 0 {
             return Out::err(outcome::BAD_ARGUMENT);
         }
+        let mut pass = azos_net::socket::QueryPass::new(azos_sched::group::proc_tid(self.0.tid));
+        let mut may = |server: &[u8; 4]| !azos_caps::cap::degraded_active() && pass.admits(server);
         let found = match query.family {
-            FAMILY_V4 => azos_net::dns::resolve_with_yield(name, nap).map(Address::v4),
-            FAMILY_V6 => azos_net::dns::resolve_aaaa_with_yield(name, nap).map(Address::v6),
+            FAMILY_V4 => azos_net::dns::resolve_for(name, nap, &mut may).map(|a| a.map(Address::v4)),
+            FAMILY_V6 => azos_net::dns::resolve_aaaa_for(name, nap, &mut may).map(|a| a.map(Address::v6)),
             _ => return Out::err(outcome::BAD_ARGUMENT),
         };
         match found {
-            Some(a) => Out::ok(a),
-            None => Out::err(outcome::NO_RESOURCE),
+            Ok(Some(a)) => Out::ok(a),
+            Ok(None) => Out::err(outcome::NO_RESOURCE),
+            Err(_) => Out::err(outcome::DENIED),
         }
     }
 

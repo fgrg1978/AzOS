@@ -522,7 +522,7 @@ fn net_endpoint(who: &[u8]) -> Option<sys::dev::NetClient<sys::dev::Ep>> {
 
 fn net_failed(who: &[u8], code: u32) {
     let why: &[u8] = match code {
-        sys::dev::outcome::DENIED => b"the net endpoint refused (rights or containment)",
+        sys::dev::outcome::DENIED => b"the net endpoint refused (rights, containment or the egress envelope)",
         sys::dev::outcome::BAD_ARGUMENT => b"not a name the resolver takes",
         sys::dev::outcome::NO_SERVER => b"the call did not reach the kernel's net interface",
         _ => b"the net interface failed the call",

@@ -121,8 +121,10 @@ spawner minted with `NODE_SUBDIR` for a strict subdirectory of one it holds.
 It is **moved** by the kernel (no `TRANSFER` on it: a minted directory is
 never sent, only lent here), its place in the warrant tree kept, with rights
 kept or lowered to `READ` and/or `WRITE`. A directory a topology row granted is
-not lent (`CapPerms`): the spawner narrows it first, so what a child can be
-given is always strictly less than what its spawner holds. A Domain names at
+not lent (`CapPerms`): the spawner mints a directory from it first. The mint
+takes a right the named directory lacks from another tree of the spawner's row
+that covers the name, so a child can be given a whole tree of its spawner, and
+never more than its spawner holds. A Domain names at
 most `FS_SUBDIR_CAPS_PER_DOMAIN` minted directories at once; the next mint is
 `TableFull` until it closes one. It goes only into a
 row that says `receives_dir = true` (CAPS.TOML; any other row, or no
@@ -132,7 +134,12 @@ names are beneath it. A child lent none holds none and keeps its row's root.
 The shell's `jail [-w] DIR command` mints `DIR` with `READ` (and `WRITE` with
 `-w`) and lends it. A selected non-root directory becomes the command’s
 root, so operands are named relative to that directory. A program whose
-row does not accept a directory must be launched from the shell root.
+row does not accept a directory must be launched from the shell root. The shell
+lends write on `/fat` and on its scratch only.
+
+A lent directory limits what the names a program is given can reach. The program
+keeps the trees its own row grants and can look for them, so what limits a
+program that does not keep to its root is its row.
 
 An endpoint entry (`MOVE_KIND_ENDPOINT`) hands a badged call right under a
 role (the shell lends a job its terminal as `In`), moved only into a row that

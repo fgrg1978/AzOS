@@ -19,7 +19,13 @@ pub(crate) fn install_safety_authority((topology, source): (Installed, SourceAct
             g.position_sources, azos_limits::GEOFENCE_POSITION_SOURCES);
     }
     let set_refused = matches!(source, SourceAction::FallbackInvalid(_));
-    match provision(&topology.operator_pubkey(), azos_limits::ESTOP_DEV_RELEASE, set_refused, volume_key) {
+    // The built-in topology has neither the fence's sources, the battery rows nor the safe states of this machine. A device that never accepted a signed one lost nothing.
+    if set_refused && super::topology::read_topo_floor() >= 1 {
+        super::config_auth::latch_for_lost_protection(azos_actuation::estop::STOP_SETTING_TOPOLOGY);
+    }
+    let authority = provision(&topology.operator_pubkey(), azos_limits::ESTOP_DEV_RELEASE, set_refused, volume_key);
+    let releasable = matches!(authority, Provision::Signed(KeyPin::Installed) | Provision::Unsigned);
+    match authority {
         Provision::Signed(KeyPin::Installed) => {
             kprintln!("[ESTOP] operator release authority provisioned from signed topology ([operator] section)")
         }
@@ -41,6 +47,10 @@ pub(crate) fn install_safety_authority((topology, source): (Installed, SourceAct
                    every release refused"),
         Provision::Nothing => azos_records::kwarn!("[ESTOP] no [operator] key in the signed topology; this build ignores \
                    /fat/OPERATOR.PUB — every release refused"),
+    }
+    if !releasable && azos_actuation::estop::estop_is_active() {
+        azos_records::kerr!("[ESTOP] LATCHED, and NOBODY can release it: this boot has no operator key ({}). Sign a topology with an \
+                   [operator] key, restart and send its release", if set_refused { "the signed topology was refused" } else { "the line above says why" });
     }
 }
 

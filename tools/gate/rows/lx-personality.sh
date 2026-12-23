@@ -188,7 +188,7 @@ gate_rows_foreign_off_row() {
         case "$isa" in
         rv) cfg="$LX_PRIMARY_CONFIG" so=linux-vdso-riscv64.so elf="$dir/riscv64imac-unknown-none-elf/release/kernel" ;;
         arm) cfg="$LX_AARCH64_CONFIG" so=aarch64/linux-vdso-aarch64.so elf="$dir/aarch64-unknown-none-softfloat/release/kernel" ;;
-        *) cfg="$REPO_ROOT/config/defconfigs/${GATE_LX_DEFC_X86}.config" so=x86_64/linux-vdso-x86_64.so elf="$dir/kernel-x86_64.elf" ;;
+        *) cfg="$GATE_CELLS/${GATE_LX_DEFC_X86}.config" so=x86_64/linux-vdso-x86_64.so elf="$dir/kernel-x86_64.elf" ;;
         esac
         # The selection names both options, so a preset that cannot hold one is refused by the option's name.
         case "$mode" in
@@ -199,7 +199,7 @@ gate_rows_foreign_off_row() {
             case "$isa" in
             rv) cfg="$PRIMARY_CONFIG" ;;
             arm) cfg="$GATE_AARCH64_CONFIG" ;;
-            *) cfg="$REPO_ROOT/config/defconfigs/${GATE_DEFC_X86}.config" ;;
+            *) cfg="$GATE_CELLS/${GATE_DEFC_X86}.config" ;;
             esac ;;
         esac
         if [ -n "$so" ]; then

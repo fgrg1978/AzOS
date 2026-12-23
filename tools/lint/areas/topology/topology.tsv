@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 37
+# api_level 38
 accounts::const MAX_HELD	const MAX_HELD: usize = 8
 accounts::const RECORD_AT	const RECORD_AT: usize = 64
 accounts::const RECORD_END	const RECORD_END: usize = TAG_AT + 4
@@ -237,7 +237,7 @@ builder::fn vmmd_pages	#[cfg(feature = "builtin-images")] fn vmmd_pages(guests: 
 builder::mod test_rows	#[cfg(feature = "builtin-images")]
 builder::struct BootGap	struct BootGap<'a>
 builder::struct RowFacts	struct RowFacts
-builder::test_rows::const TEST_ROWS	const TEST_ROWS: &[TestRow] = &[#[cfg(feature = "ipc-endpoint-canary")] TestRow { slot: Slot::Server...#0281c821f2
+builder::test_rows::const TEST_ROWS	const TEST_ROWS: &[TestRow] = &[#[cfg(feature = "ipc-endpoint-canary")] TestRow { slot: Slot::Server...#8a125d0467
 builder::test_rows::enum Sched	enum Sched
 builder::test_rows::enum Sched/Fixed(&'static [u8], u8)	
 builder::test_rows::enum Sched/OfAutorun	
@@ -256,6 +256,7 @@ builder::test_rows::field TestRow.gated	&'static [GatedCap]
 builder::test_rows::field TestRow.image	&'static [u8]
 builder::test_rows::field TestRow.instances	Option<u16>
 builder::test_rows::field TestRow.mem_pages	Option<u32>
+builder::test_rows::field TestRow.receives	&'static [MaybeStr<'static>]
 builder::test_rows::field TestRow.receives_dir	bool
 builder::test_rows::field TestRow.sched	Sched
 builder::test_rows::field TestRow.shell_grant	bool
@@ -277,9 +278,9 @@ builder::~image_budgets::~programs::const RUNTIME_LAYOUT	#[cfg(not(program_layou
 builder::~image_budgets::~programs::const SHARED_LAYOUT	#[cfg(not(program_layouts))] const SHARED_LAYOUT: Option<super::Layout> = None
 builder::~image_budgets::~programs::fn image_layout	#[cfg(not(program_layouts))] const fn image_layout(_: &[u8]) -> Option<(super::Layout, u64)>
 builder::~image_budgets::~thirdparty::fn image_layout	#[cfg(not(thirdparty_layouts))] const fn image_layout(_: &[u8]) -> Option<(super::Layout, u64)>
-builder::~net_services::const AUTORUN_NET	const AUTORUN_NET: Option<CapSpec> = if cfg!(any(feature = "cap-refusal-canary", feature = "ipc-endp...#41fc7b93dd
+builder::~net_services::const AUTORUN_NET	const AUTORUN_NET: Option<CapSpec> = if cfg!(feature = "captest-row") { None } else if cfg!(any(feat...#d728c2f0b6
 builder::~records::const LOGD_TREE	const LOGD_TREE: &[u8] = b"/fat/LOG"
-crate::const API_LEVEL	const API_LEVEL: u16 = 37
+crate::const API_LEVEL	const API_LEVEL: u16 = 38
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	
@@ -357,6 +358,7 @@ crate::enum TopologyError	enum TopologyError
 crate::enum TopologyError/Admission(AdmissionError)	
 crate::enum TopologyError/Parse(ParseError)	
 crate::enum TopologyError/Signature(VerifyError)	
+crate::fn AdmissionError::code	const fn code(self) -> u8
 crate::impl impl From<AdmissionError> for TopologyError	
 crate::impl impl From<ParseError> for TopologyError	
 crate::impl impl From<VerifyError> for TopologyError	

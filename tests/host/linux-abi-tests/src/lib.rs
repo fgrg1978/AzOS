@@ -1830,13 +1830,16 @@ mod startup_fds {
             let resolve = |_: &[u8]| Ok::<_, ()>(CwdDir { handle: 1, rights: CapPerms::READ, relative: b"fat/work\0" });
             let m = cwd_move(b"/fat/work\0", resolve, |dir| {
                 assert_eq!(dir.relative, b"fat/work\0");
-                assert_eq!(dir.handle, 1);
-                Ok(17)
+                assert_eq!((dir.handle, dir.rights), (1, CapPerms::READ));
+                Ok((17, CapPerms::RW))
             }).unwrap().unwrap();
             assert_eq!(m.role(), Some(Role::Dir));
             assert_eq!(m.handle, 17);
-            assert_eq!(m.perms, u16::from(CapPerms::READ.bits()));
+            assert_eq!(m.perms, u16::from(CapPerms::RW.bits()), "the rights of the handle that travels");
             assert!(!m.same_rights());
+            let here = |_: &[u8]| Ok::<_, ()>(CwdDir { handle: 5, rights: CapPerms::READ, relative: b"" });
+            let m = cwd_move(b"/fat/work\0", here, |_| panic!("the inherited directory is minted again")).unwrap().unwrap();
+            assert_eq!((m.handle, m.perms), (5, u16::from(CapPerms::READ.bits())));
             assert_eq!(cwd_move::<()>(b"/\0", |_| panic!("root resolved"), |_| panic!("root lent")), Ok(None));
             assert_eq!(cwd_move(b"/fat/work\0", resolve, |_| Err(())), Err(()));
         }

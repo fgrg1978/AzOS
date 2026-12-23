@@ -7,7 +7,7 @@ use core::sync::atomic::Ordering;
 use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
 
-const DNS_SERVER_PORT: u16 = 53;
+pub(crate) const DNS_SERVER_PORT: u16 = 53;
 
 const DNS_MAX_RESPONSE: usize = 512;
 
@@ -194,14 +194,27 @@ pub fn get_dns_server() -> [u8; 4] {
 /// Resolve `hostname` to an IPv4 address, calling `yield_fn` each poll. `None` on failure or timeout.
 /// One query is in flight at a time. A second caller waits, through `yield_fn`, for at most the query timeout.
 pub fn resolve_with_yield(hostname: &str, yield_fn: fn()) -> Option<[u8; 4]> {
-    let ip = resolve_type(hostname, DNS_TYPE_A, yield_fn)?;
-    Some([ip[0], ip[1], ip[2], ip[3]])
+    resolve_for(hostname, yield_fn, &mut |_| true).ok().flatten()
 }
 
 /// Resolve `hostname` to an IPv6 address, waiting as [`resolve_with_yield`] does.
 /// The query goes to the configured server over IPv4. The record type differs, not the transport.
 pub fn resolve_aaaa_with_yield(hostname: &str, yield_fn: fn()) -> Option<[u8; 16]> {
-    resolve_type(hostname, DNS_TYPE_AAAA, yield_fn)
+    resolve_aaaa_for(hostname, yield_fn, &mut |_| true).ok().flatten()
+}
+
+/// The question may not leave the node.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Refused;
+
+/// [`resolve_with_yield`] for a program. `may` says whether a question may go to that name server: asked first, so the cache answers nobody it refuses, and again when the question leaves.
+pub fn resolve_for(hostname: &str, yield_fn: fn(), may: &mut dyn FnMut(&[u8; 4]) -> bool) -> Result<Option<[u8; 4]>, Refused> {
+    Ok(resolve_type(hostname, DNS_TYPE_A, yield_fn, may)?.map(|ip| [ip[0], ip[1], ip[2], ip[3]]))
+}
+
+/// [`resolve_aaaa_with_yield`] for a program, as [`resolve_for`].
+pub fn resolve_aaaa_for(hostname: &str, yield_fn: fn(), may: &mut dyn FnMut(&[u8; 4]) -> bool) -> Result<Option<[u8; 16]>, Refused> {
+    resolve_type(hostname, DNS_TYPE_AAAA, yield_fn, may)
 }
 
 fn cached(hostname: &str, qtype: u16, now: u64) -> Option<[u8; 16]> {
@@ -237,17 +250,20 @@ impl Drop for DnsGate {
 }
 
 /// One query of `qtype`. An A result sits in the first four bytes, an AAAA result in all sixteen.
-fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> {
+fn resolve_type(
+    hostname: &str, qtype: u16, yield_fn: fn(), may: &mut dyn FnMut(&[u8; 4]) -> bool,
+) -> Result<Option<[u8; 16]>, Refused> {
     let name_cap = if cfg!(feature = "dns-name-cap-63-canary") { DNS_MAX_LABEL_LEN } else { DNS_MAX_NAME_LEN };
     if hostname.is_empty() || hostname.len() > name_cap {
-        return None;
+        return Ok(None);
     }
+    if !may(&get_dns_server()) { return Err(Refused); }
 
     let timeout_ticks = azos_limits::NET_DNS_TIMEOUT_MS as u64
         * azos_time::TIMER_FREQ / 1000;
 
     if let Some(ip) = cached(hostname, qtype, azos_time::now()) {
-        return Some(ip);
+        return Ok(Some(ip));
     }
 
     // `DNS_QUERY` is one slot. A caller that finds it taken waits as long as a query of its own would.
@@ -255,26 +271,28 @@ fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> 
     let gate_deadline = azos_time::now() + timeout_ticks;
     let _gate = loop {
         if let Some(g) = DnsGate::take() { break g; }
-        if azos_time::now() >= gate_deadline { return None; }
+        if azos_time::now() >= gate_deadline { return Ok(None); }
         yield_fn();
     };
 
     // The caller ahead may have asked the same question.
     let now = azos_time::now();
     if let Some(ip) = cached(hostname, qtype, now) {
-        return Some(ip);
+        return Ok(Some(ip));
     }
 
-    let tx_id = new_tx_id()?;
+    let Some(tx_id) = new_tx_id() else { return Ok(None) };
     let mut query_buf = [0u8; DNS_QUERY_MAX];
-    let query_len = build_query(&mut query_buf, tx_id, hostname, qtype)?;
+    let Some(query_len) = build_query(&mut query_buf, tx_id, hostname, qtype) else { return Ok(None) };
     let question_len = query_len - DNS_HDR_SIZE;
-    if question_len > DNS_QUESTION_MAX { return None; }
+    if question_len > DNS_QUESTION_MAX { return Ok(None); }
 
     // Drawn before the record is armed. `DNS_QUERY` is never held across the socket-table lock.
-    let client_port = new_source_port()?;
+    let Some(client_port) = new_source_port() else { return Ok(None) };
 
-    let server_ip = DNS_SERVER.latest().1;
+    let server_ip = get_dns_server();
+    // The turn may have been a long wait, and the lease may have named another server.
+    if !may(&server_ip) { return Err(Refused); }
     let (mac, our_ip) = (super::net_get_mac(), super::net_get_ip());
 
     // Arm before transmitting. The reply can land inside the first `net_poll()` below.
@@ -323,9 +341,9 @@ fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> 
     DNS_ACTIVE_PORT.store(0, Ordering::Release);
     { DNS_QUERY.lock().active = false; }
 
-    let (ip, ttl) = result?;
+    let Some((ip, ttl)) = result else { return Ok(None) };
     cache_result(hostname, qtype, ip, now, ttl);
-    Some(ip)
+    Ok(Some(ip))
 }
 
 /// Latch a datagram only as the answer to the outstanding query: its port, its server, its ID, its question.

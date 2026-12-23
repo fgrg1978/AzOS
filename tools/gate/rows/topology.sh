@@ -1193,6 +1193,9 @@ host_job host_feature_row "topology: IPCTEST.ELF row declares its fork children"
 host_job host_feature_row "topology: QEMU topology with IPCTEST.ELF admitted" topology-tests ipc-endpoint-canary qemu_topology_with_ipctest_admitted
 host_job host_feature_row "topology: fork gate admits IPCTEST.ELF's children" topology-tests ipc-endpoint-canary fork_gate_admits_ipctest_children
 host_job host_feature_row "topology: IPCTEST.ELF budget holds its window" topology-tests ipc-endpoint-canary ipctests_budget_holds_its_window
+host_job host_feature_row "topology: port child asks for a free port" topology-tests ipc-endpoint-canary child_ports_free_and_refused
+host_job host_canary_row "topology: port child, io port master canary" topology-tests ipc-endpoint-canary,ioport-master-canary \
+    child_ports_free_and_refused
 } # gate rows
 
 # gate-slot: pid_max_dt_row 450

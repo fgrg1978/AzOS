@@ -33,6 +33,12 @@ sys.exit(subprocess.call(sys.argv[3:]))
 ' "$1" "${CI_DISK_LOCK_WAIT:-3600}" "${@:2}"
 }
 
+# volume_cell <make's words>...: what to add to a make of an x86_64 volume that names no configuration. It is made from the
+# generic x86_64 cell, whose programs every x86_64 kernel of the gate binds: make's own default is a cell none of them builds from.
+volume_cell() {
+    case " $* " in *X86_64_DEFCONFIG=*) ;; */disk-x86_64*) x86_cell "" ;; esac
+}
+
 # Disk images are PREREQUISITES, not part of the scenario under test: a
 # failed image build must abort the whole gate loudly, never hand QEMU 32 MB
 # of zeros (a PATH without `mkfs.fat` once made nine scenario FAILs that read
@@ -43,7 +49,8 @@ make_disk() {
     local a log
     log="${CI_LOG_DIR:?}/make-disk-$(basename "$1").log"
     mkdir -p "$CI_LOG_DIR" "${AZOS_OUT:?}/build"
-    if ! disk_locked "$AZOS_OUT/build/.make_disk.lock" make "$@" >"$log" 2>&1; then
+    # shellcheck disable=SC2046
+    if ! disk_locked "$AZOS_OUT/build/.make_disk.lock" make "$@" $(volume_cell "$@") >"$log" 2>&1; then
         echo ""
         echo "  FATAL: disk image build failed: make $*"
         echo "         log: $log (its last lines follow); aborting the gate"

@@ -56,11 +56,13 @@ cfg() { # cfg <defconfig> <out>
 }
 RV_CFG="$AZOS_OUT/target/primary/qemu.config"
 ARM_CFG="$AZOS_OUT/target/primary-aarch64/qemu-aarch64.config"
+X86_CFG="$AZOS_OUT/target/primary-x86_64/check-fast.config"
+X86_CELL=("X86_64_DEFCONFIG=$X86_CFG" "X86_64_KCONFIG=$AZOS_OUT/build/x86_64-check-fast.config")
 # kcfg <isa>: the expanded configuration its kernels build from, which
 # check_fast.py cmdline reads KERNEL_CMDLINE_MAX from.
 kcfg() {
     case $1 in rv) echo "$RV_CFG" ;; arm) echo "$ARM_CFG" ;;
-        x86) echo "$AZOS_OUT/build/x86_64.config" ;; esac
+        x86) echo "$X86_CFG" ;; esac
 }
 ktest_sel() { # the selection of the ISA's ktest kernel (x86 names no `qemu`)
     case $1 in x86) echo ktest,chaos,decisions ;; *) echo "$KTEST_FEATS" ;; esac
@@ -85,7 +87,7 @@ build_arm() {
         && "$OBJCOPY" -O binary $AZOS_OUT/target/aarch64-unknown-none-softfloat/release/kernel "$2"
 }
 build_x86() { # X86_64_SELECT is the selection on the x86_64 cell
-    make x86_64 X86_64_SELECT="$1" >>"$OUT/build-x86.log" 2>&1 && cp $AZOS_OUT/build/kernel-x86_64.elf "$2"
+    make x86_64 "${X86_CELL[@]}" X86_64_SELECT="$1" >>"$OUT/build-x86.log" 2>&1 && cp $AZOS_OUT/build/kernel-x86_64.elf "$2"
 }
 DISK_rv=$AZOS_OUT/build/disk-abitest.img
 DISK_arm=$AZOS_OUT/build/disk-aarch64-abitest.img
@@ -95,6 +97,7 @@ builds_ok=1
 if [ "${CHECK_FAST_NOBUILD:-0}" != 1 ]; then
     cfg robot-sbc-riscv64-dev+qemu+linux+gui.config "$RV_CFG" \
         && cfg robot-sbc-aarch64-dev+qemu+linux+gui.config "$ARM_CFG" \
+        && cfg generic-sbc-x86_64-dev+qemu.config "$X86_CFG" \
 || { echo "check-fast: olddefconfig failed"; exit 2; }
     # make reads the images to bind from the gate's cell, not from the workspace .config.
     export KCONFIG_CONFIG="$RV_CFG"
@@ -113,8 +116,8 @@ if [ "${CHECK_FAST_NOBUILD:-0}" != 1 ]; then
             arm) build_arm "$KTEST_FEATS" "$OUT/arm-ktest.k" && build_arm qemu "$OUT/arm-sys.k" ;;
             x86) build_x86 ktest,chaos,decisions "$OUT/x86-ktest.k" && build_x86 "" "$OUT/x86-sys.k" ;;
         esac
-        d="DISK_$isa"
-        if [ -f "$OUT/$isa-sys.k" ] && rm -f "${!d}" && make "${!d}" >>"$OUT/build-$isa.log" 2>&1 \
+        d="DISK_$isa"; cell=(); [ "$isa" != x86 ] || cell=("${X86_CELL[@]}")
+        if [ -f "$OUT/$isa-sys.k" ] && rm -f "${!d}" && make "${!d}" ${cell[@]+"${cell[@]}"} >>"$OUT/build-$isa.log" 2>&1 \
            && cp "${!d}" "$OUT/$isa-sys.img"; then
             echo "ok ($((SECONDS - b0)) s)"
         else

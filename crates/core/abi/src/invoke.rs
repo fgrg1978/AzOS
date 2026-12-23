@@ -750,8 +750,9 @@ pub const NODE_ACCEPT: u16 = op(CapKind::Node, CLASS_NET, 15);
 /// whose join is longer than a path may be is `NameTooLong`. Needs
 /// `READ` on the directory. An open that changes the tree (`WRITE`,
 /// `CREATE` or `TRUNCATE`) also needs a held tree with `WRITE` that covers the
-/// result: the directory itself when it was granted with `WRITE`, otherwise
-/// another tree of the task's row (`CapPerms` when none does). Returns `CapKind`
+/// result: the directory itself, or, for a directory the task's row granted,
+/// another tree it holds (`CapPerms` when none does). A minted or lent
+/// directory ([`NODE_SUBDIR`]) is judged by its own rights alone. Returns `CapKind`
 /// for a handle that is not a directory, `NotFound` for no such file (or no
 /// directory to make it in), `IsDir` for a directory, `ReadOnly`, `Denied`,
 /// `Invalid` for an escape or a name the filesystem cannot hold, `TableFull`
@@ -760,11 +761,12 @@ pub const NODE_OPENAT: u16 = op(CapKind::Node, CLASS_FS_OPEN, 12);
 /// Mint a `Cap<Dir>` for the directory `w0` (a NUL-terminated name beneath
 /// the directory the handle names, as [`NODE_OPENAT`]'s) with the rights `w1`
 /// (`CapPerms` bits, `READ` and/or `WRITE`, at least one; a bit the handle
-/// lacks is `CapPerms`, a bit beyond those two `Invalid`): returns the new
+/// lacks is `CapPerms`, unless the task's row granted the handle and another tree
+/// of the task that covers the name has it; a bit beyond those two `Invalid`): returns the new
 /// handle. The new directory is a strict subdirectory: the name must lie
 /// beneath the handle's own and name an existing directory (`.`, `a/..` and
-/// a name that climbs out are `Invalid`). The handle is a child of the one it
-/// came from in the warrant tree, so its caveats, deadline and revocation
+/// a name that climbs out are `Invalid`). The handle is a child of the one its
+/// rights came from in the warrant tree, so its caveats, deadline and revocation
 /// are the parent's. It carries neither `DUP` nor `TRANSFER`: it is lent to a
 /// child only at spawn (`Role::Dir`), never sent. Needs `READ` on the
 /// directory. A `WRITE` handle at or beneath the package installer's subtree

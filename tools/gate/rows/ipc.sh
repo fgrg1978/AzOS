@@ -1619,7 +1619,6 @@ gate_rows_x86_rng3_row() {
         # (make re-expands an X86_64_KCONFIG whose defconfig changed), one
         # pair per row: a parallel row removes its own after its boot.
         local base="$AZOS_OUT/build/x86_64-$def.config" src="$AZOS_OUT/build/${slug}-src.config" cfg="$AZOS_OUT/build/${slug}.config"
-        [ -f "$base" ] || logged make x86_64 X86_64_DEFCONFIG=config/defconfigs/$def.config X86_64_KCONFIG="$base"
         rng3_config "$base" "$src" || { bad; echo "      no ring-3 virtio-rng configuration from $base"; return; }
         # `make x86_64` makes the digest table under KCONFIG_CONFIG: this
         # configuration's, with RNGDRV.ELF; the gate's is made again after.
@@ -1631,7 +1630,7 @@ gate_rows_x86_rng3_row() {
         else
             cp $AZOS_OUT/build/disk-x86_64.img "$disk"
         fi
-        logged make "$table" || why="${why:-$table was not made again for the gate configuration}"
+        logged make $(x86_cell "$feats") "$table" || why="${why:-$table was not made again for the gate configuration}"
         if [ -n "$why" ]; then bad; echo "      $why"; rm -f "${kimg:?}" "${disk:?}" "${src:?}" "${cfg:?}"; return; fi
         par_ready
         while [ "$(par_qemu_count)" -ge 4 ]; do sleep 2; done

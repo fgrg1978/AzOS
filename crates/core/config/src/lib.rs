@@ -100,34 +100,125 @@ pub static CFG_IMU_OFFSET_AY: AtomicU32 = AtomicU32::new(0);
 /// Accel Z calibration. Same units as [`CFG_IMU_OFFSET_AX`].
 pub static CFG_IMU_OFFSET_AZ: AtomicU32 = AtomicU32::new(0);
 
-/// Hardware watchdog timeout, in milliseconds.
+/// Hardware watchdog timeout, in milliseconds, from [`WATCHDOG_MS_FLOOR`] to [`WATCHDOG_MS_CEILING`].
 pub static CFG_WATCHDOG_MS: AtomicU32 = AtomicU32::new(WATCHDOG_MS_DEFAULT);
 
-/// Watchdog timeout when `watchdog_ms` is absent or refused.
+/// Watchdog timeout when `watchdog_ms` is absent.
 pub const WATCHDOG_MS_DEFAULT: u32 = 500;
 /// Lowest `watchdog_ms` any source may set: under it the idle keepalive and
 /// the tick cannot hold the dog on a loaded machine.
 pub const WATCHDOG_MS_FLOOR: u32 = 100;
 const _: () = assert!(WATCHDOG_MS_DEFAULT >= WATCHDOG_MS_FLOOR);
 
-/// The `watchdog_ms` value the last [`cfg_apply`] refused for lying under
-/// [`WATCHDOG_MS_FLOOR`] (the default was applied instead); `NONE_REFUSED` when it took the value.
-static WATCHDOG_REFUSED_MS: AtomicU32 = AtomicU32::new(NONE_REFUSED);
-/// No refused value is this large: any value from the floor up is taken.
-const NONE_REFUSED: u32 = u32::MAX;
+/// Highest `watchdog_ms`: a machine that hangs for longer than this has no watchdog.
+pub const WATCHDOG_MS_CEILING: u32 = 60_000;
 
-/// The value the last [`cfg_apply`] refused for `watchdog_ms`. Boot reports it.
-pub fn cfg_watchdog_refused_ms() -> Option<u32> {
-    match WATCHDOG_REFUSED_MS.load(Ordering::Relaxed) {
-        NONE_REFUSED => None,
-        v => Some(v),
-    }
+/// Highest GPIO a stop pin can be. [`ESTOP_GPIO_PIN_FAIL_CLOSED`] says that there is none.
+pub const ESTOP_GPIO_PIN_MAX: u32 = 63;
+
+/// A setting that a person's stop, or a watcher that stands in for one, depends on.
+/// A value that is there and cannot be read, or is out of range, is never taken for the absent one: the value in force stays and the key is reported.
+struct Protection {
+    key: &'static str,
+    /// `None`: the boot reads the key itself.
+    to: Option<&'static AtomicU32>,
+    /// What an absent key means. `None`: the value in force.
+    absent: Option<u32>,
+    read: fn(&[u8]) -> Option<u32>,
 }
 
-/// Whether [`cfg_set`] would take `val` for `key`: only `watchdog_ms` has a
-/// rule, a number of at least [`WATCHDOG_MS_FLOOR`].
+/// The place of a row is its bit in [`cfg_protections_refused`] and in the record of the stop: rows are added at the end.
+static PROTECTIONS: [Protection; 7] = [
+    Protection { key: "estop_gpio_pin", to: Some(&CFG_ESTOP_GPIO_PIN), absent: Some(ESTOP_GPIO_PIN_FAIL_CLOSED), read: stop_pin },
+    Protection { key: "watchdog_ms", to: Some(&CFG_WATCHDOG_MS), absent: Some(WATCHDOG_MS_DEFAULT), read: watchdog },
+    Protection { key: "net_ip", to: Some(&CFG_NET_IP), absent: None, read: whole_ip },
+    Protection { key: "net_mask", to: Some(&CFG_NET_MASK), absent: None, read: mask },
+    Protection { key: "net_gateway", to: Some(&CFG_NET_GATEWAY), absent: None, read: whole_ip },
+    Protection { key: "dhcp", to: Some(&CFG_NET_DHCP), absent: Some(0), read: switch },
+    // One outside the tick rates of the build runs at the build's (`resolve_sched_hz`).
+    Protection { key: "sched_hz", to: None, absent: None, read: whole_u32 },
+];
+
+fn stop_pin(val: &[u8]) -> Option<u32> {
+    whole_u32(val).filter(|&p| p <= ESTOP_GPIO_PIN_MAX || p == ESTOP_GPIO_PIN_FAIL_CLOSED)
+}
+
+fn watchdog(val: &[u8]) -> Option<u32> {
+    whole_u32(val).filter(|ms| (WATCHDOG_MS_FLOOR..=WATCHDOG_MS_CEILING).contains(ms))
+}
+
+fn switch(val: &[u8]) -> Option<u32> {
+    whole_u32(val).filter(|&v| v <= 1)
+}
+
+/// Ones, then zeros.
+fn mask(val: &[u8]) -> Option<u32> {
+    whole_ip(val).filter(|m| m.leading_ones() + m.trailing_zeros() == 32)
+}
+
+fn blank(b: &u8) -> bool {
+    *b == b' ' || *b == b'\t'
+}
+
+/// The one word of `val`, with blanks around it and a `#` comment after it left out. `None` for two words or none.
+fn word(val: &[u8]) -> Option<&[u8]> {
+    let val = &val[val.iter().position(|b| !blank(b))?..];
+    let end = val.iter().position(blank).unwrap_or(val.len());
+    let after = val[end..].iter().find(|b| !blank(b));
+    after.is_none_or(|b| *b == b'#').then_some(&val[..end])
+}
+
+/// A number that is all digits and fits: neither the head of a word nor a saturated one.
+fn whole_u32(val: &[u8]) -> Option<u32> {
+    word(val)?.iter().try_fold(0u32, |v, b| {
+        let digit = b.is_ascii_digit().then(|| (b - b'0') as u32)?;
+        v.checked_mul(10)?.checked_add(digit)
+    })
+}
+
+fn whole_ip(val: &[u8]) -> Option<u32> {
+    let word = word(val)?;
+    word.iter().all(|b| b.is_ascii_digit() || *b == b'.').then(|| parse_ip_packed(word))?
+}
+
+fn protection(key: &[u8]) -> Option<(usize, &'static Protection)> {
+    PROTECTIONS.iter().enumerate().find(|(_, p)| p.key.as_bytes() == key)
+}
+
+/// The protections whose value is there and was not taken, a bit each: by the last [`cfg_apply`], or with a file refused whole.
+static REFUSED: AtomicU32 = AtomicU32::new(0);
+/// The ones whose line the last [`cfg_load`] could not store.
+static LOST_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// The protections that were set and are not in force as they were set, a bit each. 0 is none.
+/// The boot names them ([`cfg_protection_names`]), and starts latched for those of [`cfg_protections_latching`].
+pub fn cfg_protections_refused() -> u32 {
+    REFUSED.load(Ordering::Acquire)
+}
+
+/// The keys that only a stop which comes in by the network depends on.
+const BY_NETWORK: [&str; 4] = ["net_ip", "net_mask", "net_gateway", "dhcp"];
+
+/// The part of `refused` that a machine does not start without: the network's keys only where a stop comes in by it.
+pub fn cfg_protections_latching(refused: u32, network_stop: bool) -> u32 {
+    let spared = |p: &Protection| !network_stop && BY_NETWORK.contains(&p.key);
+    PROTECTIONS.iter().enumerate().filter(|(_, p)| !spared(p)).fold(0, |all, (i, _)| all | refused & (1 << i))
+}
+
+pub fn cfg_protection_names(refused: u32) -> impl Iterator<Item = &'static str> {
+    PROTECTIONS.iter().enumerate().filter(move |(i, _)| refused & (1 << i) != 0).map(|(_, p)| p.key)
+}
+
+/// The protections `data` names, whatever it says of them.
+fn named_in(data: &[u8]) -> u32 {
+    let mut named = 0;
+    scan_lines(data, |key, _, _| named |= protection(key).map_or(0, |(i, _)| 1 << i));
+    named
+}
+
+/// Whether [`cfg_set`] would take `val` for `key`: a protection takes only a value it can carry out. No other key has a rule.
 pub fn cfg_value_admitted(key: &[u8], val: &[u8]) -> bool {
-    key != b"watchdog_ms" || parse_u32(val).is_some_and(|v| v >= WATCHDOG_MS_FLOOR)
+    protection(key).is_none_or(|(_, p)| (p.read)(val).is_some())
 }
 
 /// Motor speed cap, from 0 to 100.
@@ -137,7 +228,7 @@ pub static CFG_MOTOR_MAX_SPEED: AtomicU32 = AtomicU32::new(100);
 /// 0 stays in WFI and does not reboot.
 pub static CFG_PANIC_REBOOT_DELAY_MS: AtomicU32 = AtomicU32::new(0);
 
-/// GPIO for the hardware kill switch. 255 means no switch is configured.
+/// GPIO for the hardware kill switch, up to [`ESTOP_GPIO_PIN_MAX`]. 255 means no switch is configured.
 pub static CFG_ESTOP_GPIO_PIN: AtomicU32 = AtomicU32::new(255);
 
 /// Non-zero: listen for OTA on this port from boot, with no shell command.
@@ -253,25 +344,33 @@ pub fn cfg_apply_from(look_up: impl Fn(&[u8]) -> Result<Option<CfgVal>, ReadGave
     number(&CFG_TICKS_PER_M, b"ticks_per_m", 1000);
     number(&CFG_WHEEL_BASE_MM, b"wheel_base_mm", 200);
 
-    address(&CFG_NET_IP, b"net_ip");
-    address(&CFG_NET_GATEWAY, b"net_gateway");
-    address(&CFG_NET_MASK, b"net_mask");
-    number(&CFG_NET_DHCP, b"dhcp", 0);
+    let (before, lost) = (REFUSED.load(Ordering::Relaxed), LOST_LINES.load(Ordering::Relaxed));
+    let mut refused = 0;
+    for (i, p) in PROTECTIONS.iter().enumerate() {
+        let bit = 1 << i;
+        let taken = match look_up(p.key.as_bytes()) {
+            Ok(Some(v)) => match (p.read)(&v) {
+                Some(v) => Some(v),
+                None => { refused |= bit; None }
+            },
+            Ok(None) if lost & bit != 0 => { refused |= bit; None }
+            Ok(None) => p.absent,
+            Err(ReadGaveUp) => { refused |= before & bit; None }
+        };
+        if let (Some(to), Some(v)) = (p.to, taken) {
+            to.store(v, Ordering::Release);
+        }
+    }
+    REFUSED.store(refused, Ordering::Release);
 
     // Signed milli-g offsets, stored as the `u32` bit pattern.
     offset(&CFG_IMU_OFFSET_AX, b"imu_offset_ax");
     offset(&CFG_IMU_OFFSET_AY, b"imu_offset_ay");
     offset(&CFG_IMU_OFFSET_AZ, b"imu_offset_az");
 
-    if let Ok(v) = look_up(b"watchdog_ms") {
-        let wdt_ms = v.and_then(|v| parse_u32(&v)).unwrap_or(WATCHDOG_MS_DEFAULT);
-        WATCHDOG_REFUSED_MS.store(if wdt_ms < WATCHDOG_MS_FLOOR { wdt_ms } else { NONE_REFUSED }, Ordering::Relaxed);
-        CFG_WATCHDOG_MS.store(if wdt_ms < WATCHDOG_MS_FLOOR { WATCHDOG_MS_DEFAULT } else { wdt_ms }, Ordering::Release);
-    }
     number(&CFG_MOTOR_MAX_SPEED, b"motor_max_speed", 100);
 
     number(&CFG_PANIC_REBOOT_DELAY_MS, b"panic_reboot_ms", 0);
-    number(&CFG_ESTOP_GPIO_PIN, b"estop_gpio_pin", 255);
 
     number(&CFG_OTA_AUTO_RECV_PORT, b"ota_auto_recv_port", 0);
 }
@@ -340,10 +439,11 @@ impl CfgError {
 
 /// Walk each `KEY=VALUE` line once, for both the duplicate check and the load.
 /// One scanner, so the two cannot disagree about what a line is. Blank lines,
-/// `#` lines, and lines with no `=` are skipped. `key` is cut to [`MAX_KEY`]
+/// `#` lines, and lines with no `=` are skipped. One that begins with a protection's key and goes on with anything but `=` is that key with no value. `key` is cut to [`MAX_KEY`]
 /// and `value` to [`MAX_VAL`]; `raw_value_len` is the length before that cut.
 fn scan_lines<'a, F: FnMut(&'a [u8], &'a [u8], usize)>(data: &'a [u8], mut f: F) {
-    let mut i = 0;
+    // The mark some editors put before the first line would be part of its key.
+    let mut i = if data.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
     while i < data.len() {
         while i < data.len()
             && (data[i] == b'\r' || data[i] == b'\n'
@@ -360,8 +460,17 @@ fn scan_lines<'a, F: FnMut(&'a [u8], &'a [u8], usize)>(data: &'a [u8], mut f: F)
 
         let key_start = i;
         while i < data.len() && data[i] != b'=' && data[i] != b'\n' { i += 1; }
-        if i >= data.len() || data[i] != b'=' { continue; }
+        let has_value = i < data.len() && data[i] == b'=';
         let key_end = rtrim(data, key_start, i);
+        let named = &data[key_start..key_end];
+        let first = &named[..named.iter().position(|b| !b.is_ascii_alphanumeric() && *b != b'_').unwrap_or(named.len())];
+        // The `=` may be further on, in a comment.
+        if protection(first).is_some() && (!has_value || first.len() != named.len()) {
+            f(first, b"", 0);
+            while i < data.len() && data[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if !has_value { continue; }
         i += 1;
 
         let val_start = i;
@@ -371,6 +480,15 @@ fn scan_lines<'a, F: FnMut(&'a [u8], &'a [u8], usize)>(data: &'a [u8], mut f: F)
         let klen = (key_end - key_start).min(MAX_KEY);
         let vlen = (val_end - val_start).min(MAX_VAL);
         if klen == 0 { continue; }
+        let raw = &data[val_start..val_end];
+        if raw.len() > MAX_VAL && protection(named).is_some() {
+            // What is left of a cut number is another number; a long comment cuts none.
+            match word(raw).filter(|w| w.len() <= MAX_VAL) {
+                Some(w) => f(named, w, w.len()),
+                None => f(named, b"", raw.len()),
+            }
+            continue;
+        }
         f(&data[key_start..key_start + klen],
           &data[val_start..val_start + vlen],
           val_end - val_start);
@@ -416,9 +534,11 @@ pub fn cfg_load(data: &[u8]) -> Result<(), CfgError> {
     // Both counts belong to this load. A previous parse must not leak into them.
     TRUNCATED_VALUES.store(0, Ordering::Relaxed);
     DROPPED_ENTRIES.store(0, Ordering::Relaxed);
+    LOST_LINES.store(0, Ordering::Relaxed);
     write(|t| {
         t.reset();
         scan_lines(data, |key, val, raw_vlen| {
+            let bit = protection(key).map_or(0, |(i, _)| 1 << i);
             // A cut value is a string the operator did not write. The failure
             // then shows up somewhere else. Count the cut so boot can report it.
             if raw_vlen > MAX_VAL {
@@ -429,6 +549,7 @@ pub fn cfg_load(data: &[u8]) -> Result<(), CfgError> {
             // no autorun rather than a file that did not fit. Counted so
             // boot can say the file did not fit.
             if !t.put(key, val) {
+                LOST_LINES.fetch_or(bit, Ordering::Relaxed);
                 DROPPED_ENTRIES.fetch_add(1, Ordering::Relaxed);
             }
         });
@@ -546,6 +667,7 @@ pub fn cfg_defaults() {
         ("imu_offset_ay", "0"),
         ("imu_offset_az", "0"),
     ];
+    LOST_LINES.store(0, Ordering::Relaxed);
     write(|t| {
         t.reset();
         for (k, v) in DEFAULTS {
@@ -563,7 +685,7 @@ fn rtrim(data: &[u8], start: usize, end: usize) -> usize {
 fn parse_u32(s: &[u8]) -> Option<u32> {
     let mut v   = 0u32;
     let mut any = false;
-    for &b in s {
+    for &b in s.trim_ascii_start() {
         if b < b'0' || b > b'9' { break; }
         v   = v.saturating_mul(10).saturating_add((b - b'0') as u32);
         any = true;

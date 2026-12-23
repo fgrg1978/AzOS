@@ -337,40 +337,17 @@ gate_defc() { # gate_defc rv|a64|x86 <features>: the defconfig a kernel with the
     case "$1" in rv) eval "echo \$GATE_${lx}${robot}DEFC_RV" ;; a64) eval "echo \$GATE_${lx}${robot}DEFC_A64" ;; x86) eval "echo \$GATE_${lx}${robot}DEFC_X86" ;; esac
 }
 
+x86_cell() { # x86_cell <features>: the make words of the x86_64 cell a kernel with these features builds from
+    local def; def="$(gate_defc x86 "$1")"
+    echo "X86_64_DEFCONFIG=$GATE_CELLS/$def.config X86_64_KCONFIG=$AZOS_OUT/build/x86_64-$def.config"
+}
+
 gate_hardened_defconfig() { # gate_hardened_defconfig <defconfig name> <file>: that cell in the Hardened posture
     # The gate's own volumes hold no signed slot and no link key, and canary= needs secure boot off: relaxed by hand, and the
     # boot says so (`[SECURITY] WEAKER THAN ITS LEVEL`).
     { cat "${REPO_ROOT}/config/defconfigs/$1.config"
       printf '%s\n' CONFIG_SECURITY_HARDENED=y '# CONFIG_SECURE_BOOT_ENFORCED is not set' '# CONFIG_LINK_PROVISIONING_ENFORCED is not set'
     } >"$2"
-}
-
-primary_config() {
-    local tmp rc
-    mkdir -p "$PRIMARY_DIR" || return 1
-    tmp="$(mktemp -d)" || return 1
-    { cat "${REPO_ROOT}/config/defconfigs/${GATE_DEFC_RV}.config"; echo "$GATE_KCONFIG_EXTRA"; } >"$tmp/qemu.config" \
-      && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$tmp/qemu.config" python3 -m olddefconfig >/dev/null 2>&1) \
-      && grep -q '^CONFIG_BOARD_QEMU=y$' "$tmp/qemu.config" \
-      && grep -q '^CONFIG_BOOT_SELFTESTS=y$' "$tmp/qemu.config" \
-      && { cmp -s "$tmp/qemu.config" "$PRIMARY_CONFIG" || cp "$tmp/qemu.config" "$PRIMARY_CONFIG"; }
-    rc=$?
-    rm -rf "$tmp"
-    return $rc
-}
-
-aarch64_config() {
-    local tmp rc
-    mkdir -p "$AARCH64_DIR" || return 1
-    tmp="$(mktemp -d)" || return 1
-    { cat "${REPO_ROOT}/config/defconfigs/${GATE_DEFC_A64}.config"; echo "$GATE_KCONFIG_EXTRA"; } >"$tmp/qemu-aarch64.config" \
-      && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$tmp/qemu-aarch64.config" python3 -m olddefconfig >/dev/null 2>&1) \
-      && grep -q '^CONFIG_ARCH_AARCH64=y$' "$tmp/qemu-aarch64.config" \
-      && grep -q '^CONFIG_BOOT_SELFTESTS=y$' "$tmp/qemu-aarch64.config" \
-      && { cmp -s "$tmp/qemu-aarch64.config" "$AARCH64_CONFIG" || cp "$tmp/qemu-aarch64.config" "$AARCH64_CONFIG"; }
-    rc=$?
-    rm -rf "$tmp"
-    return $rc
 }
 
 # Expand a normal gate cell with a reproducible mask enabled.
@@ -392,17 +369,18 @@ ipc_group_cfg() { # ipc_group_cfg <config> <expanded file>: the same kernel with
         grep -qx 'CONFIG_IPC_GROUP_MAX=4' "$2"
 }
 
+# The one expansion of the gate's cells, on every ISA: $GATE_CELLS/<name>.config is the defconfig with GATE_KCONFIG_EXTRA (what
+# `make x86_64` expands, and what a row adds its own lines to), <expanded file> what olddefconfig makes of it.
 gate_config() { # gate_config <defconfig name> <expanded file> <line it must hold>
-    local tmp rc
-    mkdir -p "${2%/*}" || return 1
+    local cell="$GATE_CELLS/$1.config" tmp rc
+    mkdir -p "$GATE_CELLS" "${2%/*}" || return 1
     tmp="$(mktemp -d)" || return 1
-    { cat "${REPO_ROOT}/config/defconfigs/$1.config"; echo "$GATE_KCONFIG_EXTRA"; } >"$tmp/c.config" \
+    cat "${REPO_ROOT}/config/defconfigs/$1.config" >"$tmp/cell" && echo "$GATE_KCONFIG_EXTRA" >>"$tmp/cell" \
+      && { cmp -s "$tmp/cell" "$cell" || cp "$tmp/cell" "$cell"; } && cp "$tmp/cell" "$tmp/c.config" \
       && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$tmp/c.config" python3 -m olddefconfig >/dev/null 2>&1) \
-      && grep -q "^$3\$" "$tmp/c.config" \
+      && grep -q "^$3\$" "$tmp/c.config" && grep -q '^CONFIG_BOOT_SELFTESTS=y$' "$tmp/c.config" \
       && { cmp -s "$tmp/c.config" "$2" || cp "$tmp/c.config" "$2"; }
-    rc=$?
-    rm -rf "$tmp"
-    return $rc
+    rc=$?; rm -rf "${tmp:?}"; return $rc
 }
 
 # The board rows (vf2/k1): each expands ITS OWN defconfig the way

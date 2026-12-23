@@ -1,6 +1,6 @@
 # AzOS roadmap
 
-> **AzOS is the kernel where every call carries its deadline and every physical
+> **AzOS is the kernel where every call can carry its deadline and every physical
 > effect carries its authority: admitted against a declared budget, or refused
 > with a receipt. It never degrades silently.**
 
@@ -24,13 +24,16 @@ Each item names the code that implements it; the reference documentation is in
   a Kconfig option. A refusal returns a receipt, and `why <id>` prints the chain: row, capability, rule and
   numbers.
 - **Deadlines in the call.** The call descriptor carries an absolute deadline
-  and the clock it is measured on; a call whose deadline has passed is refused
-  before it is queued.
+  and the clock it is measured on, or 0 for none; a call whose deadline has
+  passed is refused before it is queued. The register form, which the IPC fast
+  path takes, has no deadline.
 - **Capabilities with a warrant tree.** Typed handles that can be narrowed,
   given an expiry and revoked with everything derived from them. 30 system
   calls; everything else is an operation on an object a task holds.
-- **A signed topology.** Capabilities, schedules and placement come from a
-  signed, device-bound file admitted at boot. A program runs under a
+- **A declared topology.** Capabilities, schedules and placement come from a
+  topology admitted at boot: signed files bound to the device, or the one built
+  into the kernel image. Kconfig says which, and can refuse to boot without the
+  signed files. A program runs under a
   system-call filter bound to the digest of its image and inherits nothing
   else. There is no root user to escalate to.
 - **Scheduling that admits or refuses.** Deadline (EDF with CBS reservations),
@@ -52,8 +55,8 @@ Each item names the code that implements it; the reference documentation is in
   the other host at run time, and each move is recorded.
 - **One tree, three ISAs, every domain.** riscv64, aarch64 and x86_64 behind
   one architecture API. Presets for robot, industrial, automotive, firmware,
-  IoT/HMI, wearable, gateway, desktop, server and microVM, plus a separate
-  MMU-less kernel (`micro/`) for microcontrollers.
+  IoT/HMI, wearable, gateway, desktop, server, IA (intent environment) and
+  microVM, plus a separate MMU-less kernel (`micro/`) for microcontrollers.
 - **Interfaces.** A native Rust `std` target, C through a relibc port,
   optional Linux binaries in a capability box, and endpoints exported to peer
   nodes under per-session warrants.
@@ -82,6 +85,6 @@ These are directions, in no order and with no dates.
 - **Proofs name their mechanisms:** the latch, the gate, capabilities, IPC and admission.
 - **Linux programs and drivers** are welcome through the ring-3 runtime and the guest; the native ABI stays small and its own.
 - **No number without its method.** Every published measurement names the configuration, the unit (instructions, cycles or nanoseconds) and the script that reproduces it.
-- **No stability guarantees for the ABI or the on-disk formats.**
+- **Stability.** ABI surfaces are versioned from 1.0. A surface marked `frozen` grows only by adding; a `provisional` one may still change. Nothing is promised as stable before a release for users, and that includes the on-disk formats.
 
 Licence: `Apache-2.0 OR GPL-2.0-only`. Security reports: [`SECURITY.md`](SECURITY.md).

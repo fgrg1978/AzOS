@@ -912,4 +912,4 @@ const _: () = assert!(azos_drv_api::API_LEVEL == 2);
 const _: () = assert!(azos_devif::API_LEVEL == 20);
 const _: () = assert!(azos_hwbus::API_LEVEL == 7);
 const _: () = assert!(azos_idl::API_LEVEL == 3);
-const _: () = assert!(azos_topology::API_LEVEL == 37);
+const _: () = assert!(azos_topology::API_LEVEL == 38);

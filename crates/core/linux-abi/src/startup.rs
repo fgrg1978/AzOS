@@ -102,14 +102,14 @@ pub struct CwdDir<'a> {
     pub relative: &'a [u8],
 }
 
-/// Only the exact cwd travels. At "/" the child uses its row's root.
+/// Only the exact cwd travels, with the rights `mint` answers for the handle it made. At "/" the child uses its row's root.
 pub fn cwd_move<'a, E>(
     cwd: &'a [u8],
     resolve: impl FnOnce(&'a [u8]) -> Result<CwdDir<'a>, E>,
-    mint: impl FnOnce(&CwdDir<'_>) -> Result<u64, E>,
+    mint: impl FnOnce(&CwdDir<'_>) -> Result<(u64, azos_abi::cap::CapPerms), E>,
 ) -> Result<Option<azos_abi::ushell::Move>, E> {
     if cwd == b"/\0" { return Ok(None); }
     let dir = resolve(cwd)?;
-    let handle = if dir.relative.is_empty() { dir.handle } else { mint(&dir)? };
-    Ok(Some(azos_abi::ushell::Move::handle(Role::Dir, handle).with_perms(dir.rights)))
+    let (handle, rights) = if dir.relative.is_empty() { (dir.handle, dir.rights) } else { mint(&dir)? };
+    Ok(Some(azos_abi::ushell::Move::handle(Role::Dir, handle).with_perms(rights)))
 }

@@ -144,7 +144,7 @@ class X86Rows(unittest.TestCase):
                 "qgrep", "log_lines", "ushell_row")), call])
             body = "ci_lx_feats() { false; }; ci_robot_feats() { case \",$1,\" in *,use-robot,*) ;; *) false ;; esac; }\n" + body
             run = bash(body, AZOS_OUT=tmp, CI_LOG_DIR=tmp, CALLS=str(work / "calls"), QEMU_X86=str(work / "qemu"), KERNEL="k",
-                       A64_IMG="k64", RECOVERY_PROMPT_RE="robot> ", WANT_FEATS=feats, **env)
+                       GATE_CELLS=str(REPO / "config/defconfigs"), A64_IMG="k64", RECOVERY_PROMPT_RE="robot> ", WANT_FEATS=feats, **env)
             calls = (work / "calls").read_text().splitlines() if (work / "calls").exists() else []
             return run.stdout + run.stderr, [c.replace(tmp, "OUT") for c in calls]
 

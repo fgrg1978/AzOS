@@ -33,7 +33,11 @@ pub fn cfg_load_verified(ini_bytes: &[u8], sig_ok: bool) -> ConfigTrust {
         crate::cfg_apply();
         crate::CFG_ESTOP_GPIO_PIN.store(ESTOP_GPIO_PIN_FAIL_CLOSED, Ordering::Release);
         match parsed {
-            Some(Err(e)) => ConfigTrust::Rejected(e),
+            Some(Err(e)) => {
+                // The file is the operator's, and every protection in it is lost with it.
+                crate::REFUSED.store(crate::named_in(ini_bytes), Ordering::Release);
+                ConfigTrust::Rejected(e)
+            }
             _ => ConfigTrust::FailClosed,
         }
     }

@@ -754,6 +754,9 @@ impl Shell {
         let n = self.absolute(dir, &mut tmp).ok_or(FsError::Invalid)?;
         abs[..n].copy_from_slice(&tmp[..n]);
         abs[n] = 0;
+        if rights.contains(sys::CapPerms::WRITE) && !jail::lends_write(&abs[..n]) {
+            return Err(FsError::Denied);
+        }
         let root = self.root.ok_or(FsError::NotFound)?;
         sys::fs::subdir(root, sys::below_root(&abs[..n + 1]), rights)
     }

@@ -116,3 +116,104 @@ fn the_wire_form_round_trips() {
     assert_eq!(rep.words[2], 0x0A00_007C, "the server");
     assert_eq!(rep.n_words, 8, "status, outcome and six words of NtpStatus");
 }
+
+const NAME_SERVER: [u8; 4] = [10, 0, 2, 3];
+
+/// Who the egress gate was asked about: the task, the class, the address and the port.
+static ASKED: std::sync::Mutex<Vec<(u32, u8, u32, u16)>> = std::sync::Mutex::new(Vec::new());
+
+fn note(tid: u32, class: azos_common::envelope::DestClass, dest: u32, port: u16) {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((tid, class as u8, dest, port));
+}
+
+/// The stack over a recorded wire, with a private name server that never answers.
+struct Asking;
+
+impl Asking {
+    fn open(gate: azos_net::socket::EgressGate) -> Asking {
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        azos_net::shim_fwd::arm(azos_net::shim_fwd::Fwd { ip: [10, 0, 2, 15], mask: [255, 255, 255, 0], ..Default::default() });
+        azos_net::shim_arm_net_poll(true);
+        azos_net::dns::set_dns_server(NAME_SERVER);
+        azos_net::socket::set_egress_gate(gate);
+        azos_net::shim_pin_clock(Some(1_000));
+        // The first sleep outlasts the query.
+        azos_sched::shim_set_block_hook(Some(Box::new(|_| azos_net::shim_pin_clock(Some(u64::MAX / 2)))));
+        Asking
+    }
+
+    fn frames(&self) -> usize {
+        let f = azos_net::shim_fwd::disarm().expect("armed");
+        f.log.iter().filter(|e| e.starts_with("net_raw_send")).count()
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        azos_caps::cap::degraded_set(false);
+        azos_net::socket::clear_egress_gate_for_test();
+        azos_net::dns::set_dns_server([8, 8, 8, 8]);
+        azos_net::ip::arp_txq_reset_for_test();
+        azos_net::shim_arm_net_poll(false);
+        azos_net::shim_fwd::disarm();
+        azos_net::shim_pin_clock(None);
+        azos_sched::shim_set_block_hook(None);
+    }
+}
+
+/// The caller's process is asked about, once, whoever runs; then the question leaves.
+#[test]
+fn query_asks_callers_envelope() {
+    fn admit(tid: u32, class: azos_common::envelope::DestClass, dest: u32, port: u16) -> bool {
+        note(tid, class, dest, port);
+        true
+    }
+    const PROCESS: u32 = 0x7e45_0007;
+    let _g = serial();
+    let tid = setup();
+    let a = Asking::open(admit);
+    azos_sched::group::shim_set_member(SLOT, PROCESS);
+    azos_sched::group::shim_set_member_tid(tid);
+    azos_sched::set_current_task_tid(tid + 1);
+    let r = server(tid, CapPerms::READ).resolve(Query::new(FAMILY_V4, b"asked.example").unwrap());
+    azos_sched::group::shim_set_member(SLOT, 0);
+    assert_eq!(r, Out::err(outcome::NO_RESOURCE), "nobody answers");
+    let private = azos_common::envelope::DestClass::Private as u8;
+    assert_eq!(*ASKED.lock().unwrap(), [(PROCESS, private, u32::from_be_bytes(NAME_SERVER), 53)]);
+    assert_ne!(a.frames(), 0, "the question left");
+}
+
+/// A refused question is `DENIED`, in both families, and nothing leaves.
+#[test]
+fn refused_query_sends_nothing() {
+    fn refuse(tid: u32, class: azos_common::envelope::DestClass, dest: u32, port: u16) -> bool {
+        note(tid, class, dest, port);
+        false
+    }
+    let _g = serial();
+    let tid = setup();
+    let a = Asking::open(refuse);
+    for family in [FAMILY_V4, FAMILY_V6] {
+        let q = Query::new(family, b"refused.example").unwrap();
+        assert_eq!(server(tid, CapPerms::READ).resolve(q), Out::err(outcome::DENIED), "family {family}");
+    }
+    assert_eq!(a.frames(), 0);
+}
+
+/// Containment refuses a question, also one that arrives after the gate admitted it.
+#[test]
+fn contained_query_sends_nothing() {
+    fn contains(tid: u32, class: azos_common::envelope::DestClass, dest: u32, port: u16) -> bool {
+        note(tid, class, dest, port);
+        azos_caps::cap::degraded_set(true);
+        true
+    }
+    let _g = serial();
+    let tid = setup();
+    let a = Asking::open(contains);
+    let q = Query::new(FAMILY_V4, b"contained.example").unwrap();
+    assert_eq!(server(tid, CapPerms::READ).resolve(q), Out::err(outcome::DENIED), "contained on the way");
+    assert_eq!(server(tid, CapPerms::READ).resolve(q), Out::err(outcome::DENIED), "contained already");
+    assert_eq!(ASKED.lock().unwrap().len(), 1, "the second was not put to the gate");
+    assert_eq!(a.frames(), 0);
+}

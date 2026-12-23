@@ -641,3 +641,29 @@ fn resolve_with_yield_calls_the_yield_function_while_it_waits() {
          able to hand off instead of spinning",
     );
 }
+
+/// The cache answers nobody the name server is closed to.
+#[test]
+fn refused_asker_misses_cache() {
+    let _g = begin();
+    plan(&[base_plan()]);
+    let ip = Some([93, 184, 216, 34]);
+    assert_eq!(dns::resolve_with_yield("kept.test", core::hint::spin_loop), ip);
+    assert_eq!(dns::resolve_for("kept.test", core::hint::spin_loop, &mut |_| true), Ok(ip), "from the cache");
+    assert_eq!(dns::resolve_for("kept.test", core::hint::spin_loop, &mut |_| false), Err(dns::Refused));
+}
+
+/// The right to ask is looked at again when the question leaves.
+#[test]
+fn query_asks_again_before_leaving() {
+    let _g = begin();
+    let mut asked = 0;
+    let mut once = |server: &[u8; 4]| {
+        assert_eq!(*server, SERVER_IP);
+        asked += 1;
+        asked == 1
+    };
+    assert_eq!(dns::resolve_for("late.test", core::hint::spin_loop, &mut once), Err(dns::Refused));
+    assert_eq!(asked, 2);
+    assert!(sent_query().is_none(), "the question left");
+}

@@ -129,15 +129,25 @@ const ABICHILD_CAPS: &[CapSpec<'static>] = if azos_limits::INSPECT && azos_limit
     &ABICHILD_PLAIN as &[CapSpec<'static>]
 };
 
-/// Ring-3 port I/O (`abitest`'s `check_ioports`): the POST port 0x80, nothing behind it on QEMU,
-/// where the build has a port space that holds it, and only with the refusal canaries so a board
-/// topology grants no port to a test image.
+/// Ring-3 port I/O (`abitest`'s `check_ioports`): port 0x300, the ISA prototype card's, nothing behind it on QEMU,
+/// and the DMA page register 0x80, which the kernel refuses to mint. Only where the build has a port space that
+/// holds them, and only with the refusal canaries so a board topology grants no port to a test image.
 #[cfg(feature = "ipc-endpoint-canary")]
 const ABICHILD_GATED: &[GatedCap] = &[
     // `abichild`'s datagram echo, the other end of `abitest`'s UDP checks.
     GatedCap { when: true, cap: NET_PORT },
     GatedCap {
-        when: cfg!(feature = "cap-refusal-canary") && azos_limits::X86_IOPORT_BITMAP_PORTS > 0x80,
+        when: cfg!(feature = "cap-refusal-canary") && azos_limits::X86_IOPORT_BITMAP_PORTS > 0x300,
+        cap: CapSpec {
+            kind: CapKind::Device,
+            perms: CapPerms::RW,
+            target: MaybeStr::from_bytes(b"ioport.768.1"), transfer: false, actuator: false, ops: 0,
+        },
+    },
+    GatedCap {
+        when: cfg!(feature = "cap-refusal-canary")
+            && azos_limits::X86_IOPORT_BITMAP_PORTS > 0x80
+            && !azos_limits::DMA_RING3_WITHOUT_IOMMU,
         cap: CapSpec {
             kind: CapKind::Device,
             perms: CapPerms::RW,

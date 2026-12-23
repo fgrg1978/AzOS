@@ -1401,6 +1401,11 @@ host_job host_canary_row "sock: move exit recheck canary" syscall-tests socket-m
 host_job host_canary_row "sock: closed socket unnamed canary" syscall-tests socket-closed-unnamed-canary closed_socket_is_stale_everywhere
 host_job host_canary_row "sock: holder closes canary" syscall-tests socket-guest-closes-canary holder_uses_but_never_closes
 host_job host_canary_row "sock: holder envelope canary" syscall-tests egress-guest-unasked-canary both_envelopes_hold
+# A name query is a program's egress (net_host.rs, dns.rs `resolve_for`).
+host_job mutant_row "net: refused query canary" query-ungated
+host_job mutant_row "net: contained query canary" query-uncontained
+host_job mutant_row "net: query caller canary" query-asks-thread
+host_job mutant_row "net: query server canary" query-asks-server
 host_job host_canary_row "sock: ring owner envelope canary" syscall-tests ring-caller-unasked-canary ring_entry_asks_ring_owner
 host_job host_canary_row "sock: moved caller envelope canary" syscall-tests egress-guest-unasked-canary moved_socket_keeps_callers_envelope
 host_job host_canary_row "sock: window bind canary" syscall-tests socket-gen-ignored-canary window_binds_nothing_else

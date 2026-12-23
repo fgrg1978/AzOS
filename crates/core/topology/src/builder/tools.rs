@@ -122,7 +122,8 @@ pub(super) const fn block_part_target(partition: u8) -> &'static [u8] {
 pub(super) const COREUTIL_INSTANCES: u16 = azos_limits::COREUTIL_INSTANCES as u16;
 
 /// `COREUTIL.ELF`'s authority outside `CONSOLE_LOCKDOWN`: `/fat` and its own
-/// scratch read-write (not the USB stick, which only the shell writes) and
+/// scratch read-write (not the USB stick, which only the shell writes, and which
+/// it lends to no tool for writing) and
 /// the read-only root directory they are opened beneath: the tools open the
 /// paths the user types, anywhere (the shell's `jail` narrows a run). No endpoint, no
 /// region, no task view. The canaries put one thing too many in the row

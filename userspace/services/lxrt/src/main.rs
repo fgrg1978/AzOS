@@ -368,10 +368,16 @@ impl Native for Sys {
             })
         }, |d| {
             let parent = DirRef::from_raw(d.handle as usize).ok_or(Status::CapKind.to_syscall_ret())?;
-            let cap = sys::fs::subdir(parent, d.relative, d.rights).map_err(|e| e.word() as i64)?;
+            // The child changes files there where this program may; the kernel refuses a right no directory of ours has.
+            use azos_abi::{call_error::FsError, cap::CapError};
+            let (cap, rights) = match sys::fs::subdir(parent, d.relative, CapPerms::RW) {
+                Ok(cap) => (cap, CapPerms::RW),
+                Err(e) if !matches!(e, FsError::Denied | FsError::Cap(CapError::MissingPerms)) => return Err(e.word() as i64),
+                Err(_) => (sys::fs::subdir(parent, d.relative, d.rights).map_err(|e| e.word() as i64)?, d.rights),
+            };
             let handle = cap.raw();
             minted = Some(cap);
-            Ok(handle as u64)
+            Ok((handle as u64, rights))
         });
         match dir {
             Ok(Some(m)) => if let Err(e) = moves.push(m) { return e.to_syscall_ret(); },

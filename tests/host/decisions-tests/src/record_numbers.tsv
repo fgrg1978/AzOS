@@ -538,6 +538,7 @@
 	ESTOP_ACTION_MANAGER_LOST	21
 	ESTOP_ACTION_POWER_DOWN	23
 	ESTOP_ACTION_SAFE_STATE_REFUSED	24
+	ESTOP_ACTION_STOP_SETTING	27
 @	estop-restop subject	crates/core/actuation/src/estop.rs	pub const ESTOP_ACTION_RELEASE_RACED: u8 = {	18
 		18
 @	estop-restop subject	crates/core/actuation/src/logger_replay.rs	*	pub const ESTOP_ACTION_

@@ -163,6 +163,25 @@ fn verified_but_ambiguous_fails_closed() {
     assert_eq!(cfg_get(b"autorun").as_deref(), None, "no line of an ambiguous file runs");
 }
 
+/// A file refused whole takes its protections with it, whichever key is the repeated one. One that names none lost none.
+///
+/// Mutant `rejected-file-lost-nothing`.
+#[test]
+fn rejected_file_names_lost_protections() {
+    use azos_config::{cfg_protection_names, cfg_protections_refused};
+    let _g = fresh();
+    let lost = |ini: &[u8]| {
+        assert!(matches!(cfg_load_verified(ini, true), ConfigTrust::Rejected(_)));
+        cfg_protection_names(cfg_protections_refused()).collect::<Vec<_>>()
+    };
+    assert_eq!(lost(b"watchdog_ms=200\nestop_gpio_pin=5\npid_kp=1\npid_kp=2\n"), ["estop_gpio_pin", "watchdog_ms"]);
+    assert!(lost(b"pid_kp=1\npid_kp=2\n").is_empty());
+    assert_eq!(cfg_load_verified(b"estop_gpio_pin=x\n", true), ConfigTrust::Verified);
+    assert_eq!(cfg_protection_names(cfg_protections_refused()).collect::<Vec<_>>(), ["estop_gpio_pin"]);
+    assert_eq!(cfg_load_verified(b"estop_gpio_pin=x\n", false), ConfigTrust::FailClosed);
+    assert_eq!(cfg_protections_refused(), 0, "an untrusted file says nothing");
+}
+
 // `config_authority_decision` is the whole policy. The kernel only gathers its two inputs.
 mod authority {
     use azos_config::{

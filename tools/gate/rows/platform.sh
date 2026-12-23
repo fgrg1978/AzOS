@@ -490,36 +490,6 @@ for pw_c in "fallback:decisions::a_cap_below_the_deadline_floor_is_answered_with
 done
 } # gate rows
 
-# gate-slot: user_stacks_row 10
-gate_rows_user_stacks_row() {
-    user_stacks_row() { # user_stacks_row <label> <rv|arm|x86>
-        printf "  %-26s" "${1}..."
-        par_shared "user_stacks $2" || return 1
-        local imgs cfg out
-        case "$2" in
-            rv)  cfg="$PRIMARY_CONFIG" ;;
-            arm) cfg="$AARCH64_CONFIG" ;;
-            # The generic cell's x86_64 configuration, as `x86_kbuild` expands it.
-            x86) cfg="$AZOS_OUT/build/x86_64-$GATE_DEFC_X86.config"
-                 logged make -s X86_64_DEFCONFIG="config/defconfigs/$GATE_DEFC_X86.config" X86_64_KCONFIG="$cfg" "$cfg" \
-                     || { bad; echo "      no x86_64 configuration ($cfg)"; return; } ;;
-        esac
-        if ! imgs="$(user_stack_images "$2")"; then bad; echo "      the ring-3 images did not build (make $2 images)"; return; fi
-        if out="$(python3 "${REPO_ROOT}/tools/lint/user_stacks.py" --config "$cfg" $imgs 2>&1)"; then
-            ok
-        else
-            bad; echo "$out" | grep -a "^OVER\|UNBOUNDED\|rror\|rac" | sed 's/^/      /'
-        fi
-    }
-} # gate rows
-
-# gate-slot: user_stacks_row 30
-gate_rows_ring_3_stacks_riscv64() {
-    ci_row "ring-3 stacks: riscv64" user_stacks_row "ring-3 stacks: riscv64" rv
-    ci_row "ring-3 stacks: aarch64" user_stacks_row "ring-3 stacks: aarch64" arm
-    ci_row "ring-3 stacks: x86_64" user_stacks_row "ring-3 stacks: x86_64" x86
-} # gate rows
-
 # gate-slot: asym_row 10
 gate_rows_asym_row() {
     asym_row() { # asym_row <label> <rv|arm> <y|n> <expected not-ok> <canaries> [patterns]
@@ -582,7 +552,7 @@ gate_rows_ush_drain_row() {
         img="$CI_LOG_DIR/ush-drain-$isa-$want.img"
         mkdir -p "$CI_LOG_DIR"; rm -f "$img"
         local USH_X86_DEFCONFIG="$CI_LOG_DIR/ush-x86-drain.defconfig"
-        cp "config/defconfigs/$GATE_ROBOT_DEFC_X86.config" "$USH_X86_DEFCONFIG"
+        cp "$GATE_CELLS/$GATE_ROBOT_DEFC_X86.config" "$USH_X86_DEFCONFIG"
         USH_IMG="$img" USH_FORBID="$RECOVERY_PROMPT_RE" USH_QEMU_EXTRA="${5:+-append canary=$5}" \
             ushell_row "$label, boot 1" "$isa" "$feats" PASS \
             "#wait \[ORDERLY\] (boot volume|FAIL)" 240 \

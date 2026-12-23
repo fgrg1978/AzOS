@@ -344,7 +344,7 @@ pub use timebase::{now, vdso_ns, TIMER_FREQ};
 #[path = "../../../../../../crates/core/time/src/timer_arm.rs"]
 pub mod timer_arm;
 pub fn sched_hz_get() -> u64 { 100 }
-pub use azos_config::{cfg_watchdog_refused_ms, WATCHDOG_MS_DEFAULT, WATCHDOG_MS_FLOOR};
+pub use azos_config::{WATCHDOG_MS_DEFAULT, WATCHDOG_MS_FLOOR};
 pub mod watch;
 pub use watch::{idle_keepalive_us, timer_overdue, wdt_counter, wdt_has_hardware, wdt_init, wdt_kick, Cpu, ARCH, CFG_WATCHDOG_MS};
 

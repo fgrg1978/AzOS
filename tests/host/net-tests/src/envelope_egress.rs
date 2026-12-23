@@ -503,3 +503,26 @@ fn two_domains_sending_with_no_gate_each_leave_a_record() {
     });
     assert_eq!(owners, vec![TASK, TASK + 1]);
 }
+
+/// A question to a name server is admitted by the levels that reach the server, once a level.
+#[test]
+fn query_reaches_as_a_datagram() {
+    let _s = begin(0);
+    let reach = [(PUBLIC, 0), (PRIVATE, 1), (LINK, 2)];
+    for (server, last) in reach {
+        for level in 0..azos_common::envelope::LEVELS {
+            *LEVEL.lock().unwrap() = level;
+            assert_eq!(socket::QueryPass::new(TASK).admits(&server), level <= last, "{server:?} at level {level}");
+        }
+    }
+    *LEVEL.lock().unwrap() = 0;
+    ASKED.lock().unwrap().clear();
+    let mut pass = socket::QueryPass::new(TASK);
+    assert!(pass.admits(&PUBLIC) && pass.admits(&PUBLIC));
+    assert_eq!(*ASKED.lock().unwrap(), [(TASK, DestClass::Public as u8, u32::from_be_bytes(PUBLIC), 53)], "asked once");
+    assert!(pass.admits(&PRIVATE), "another server");
+    assert_eq!(ASKED.lock().unwrap().len(), 2);
+    *LEVEL.lock().unwrap() = 3;
+    assert!(!pass.admits(&PRIVATE), "a tighter level");
+    assert!(!socket::QueryPass::new(0).admits(&PRIVATE), "nobody asks");
+}

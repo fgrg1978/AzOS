@@ -103,6 +103,17 @@ fn arm(pin: u32) -> Option<Armed> {
     })
 }
 
+const _: () = assert!(azos_config::ESTOP_GPIO_PIN_MAX as usize == gpio::GPIO_MAX_PINS - 1, "CONFIG.INI admits a stop pin the board does not have");
+
+/// A stop button that was set and that nothing reads is not the same as none: the machine does not move until an operator releases it knowing so.
+fn stop_for_unread_pin(pin: u32) {
+    use azos_actuation::{estop, fault_stop};
+    let fault = fault_stop::Fault { source: estop::ESTOP_ACTION_STOP_SETTING, detail: estop::STOP_SETTING_PIN_UNREAD, durable: true };
+    if fault_stop::stop(fault).is_new() {
+        azos_records::kerr!("[KILLSW] estop_gpio_pin={} is set and nothing reads it: E-STOP LATCHED", pin);
+    }
+}
+
 fn kill_switch_task(_: usize) {
     TID.store(azos_sync::waitqueue::caller_tid(), Ordering::Release);
     let recheck = TIMER_FREQ * azos_limits::KILL_SWITCH_RECHECK_MS as u64 / 1000;
@@ -122,6 +133,9 @@ fn kill_switch_task(_: usize) {
             azos_actuation::estop::set_stop_pin_read(armed.is_some());
             kept = armed.as_ref().map(|a| a.pin).or(kept);
             asked = Some(pin);
+            if armed.is_none() && pin != azos_actuation::estop_pin::NO_PIN {
+                stop_for_unread_pin(pin);
+            }
         }
         let mut deadline = now().saturating_add(recheck);
         if let Some(a) = armed.as_mut() {

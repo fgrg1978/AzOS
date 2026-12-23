@@ -453,7 +453,7 @@ gate_rows_vdso_only_row() {
             done
             sleep 3; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null ;;
         x86)
-            { cat "config/defconfigs/$(gate_defc x86 qemu).config"; echo "$GATE_KCONFIG_EXTRA"; [ "$mode" != off ] || printf '%s\n' "$line"; } >"$cfg.def"
+            { cat "$GATE_CELLS/$(gate_defc x86 qemu).config"; [ "$mode" != off ] || printf '%s\n' "$line"; } >"$cfg.def"
             X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-vdso.elf \
             X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg.def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-vdso-$mode.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-vdso-$mode X86_64_IMG=$AZOS_OUT/build/kernel-x86_64-vdso.elf" \
                 x86_kbuild "$feats" "$kimg" || { bad; echo "      make x86_64 did not build"; return; }

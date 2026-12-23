@@ -9,6 +9,15 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Changed
 
+- A directory minted with `NODE_SUBDIR` or lent at a spawn is judged by its own rights. A program that
+  needs to change files there has to be given it with `WRITE`; without it the change answers `Denied`,
+  and an open for writing `CapPerms`. A mint may take `WRITE` from another tree of the caller's row,
+  and the shell's `jail -w` works on `/fat` and on its scratch
+  ([Documentation/storage.md](Documentation/storage.md#directory-capabilities-and-capdir-namespaces)).
+- `Net::resolve` is held to the calling process's `egress` envelope and to containment, as a
+  datagram to the name server is; a refusal answers `DENIED`
+  ([Documentation/network.md](Documentation/network.md#dns)).
+
 - A capability that comes back after a failed `SYS_IPC_CALL`, `SYS_IPC_REPLY` or `SYS_SPAWN_EX`
   has a new handle, which the kernel writes over its entry in the caller's descriptor or request; one it
   cannot write there is closed and the call answers `Fault`. `SYS_IPC_REPLY` takes a writable
@@ -16,12 +25,13 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
   hands back the handle the capability has now
   ([Documentation/ipc.md](Documentation/ipc.md)).
 
-- The ABI froze at v1. Every surface is 1.0, `CAPS.TOML` included (was 9.1; its parser
+- ABI surfaces are versioned from 1.0. One marked `frozen` grows only by adding; a `provisional`
+  one may still change, and nothing is promised as stable before a release for users.
+  Every surface started at 1.0, `CAPS.TOML` included (was 9.1; its parser
   reads only 1.0 and refuses an older format with one error), though
   `CAPS.TOML` is tracked and not yet frozen (the security log is 1.0, was 6; the
   `CONFIG.SIG` sidecar 1.0, was 2); an unknown syscall number, op, query,
-  futex operation or io_ring opcode answers `Unsupported`; from here a frozen surface only grows by adding, each addition
-  raising its minor
+  futex operation or io_ring opcode answers `Unsupported`; each addition to a frozen surface raises its minor
   ([Documentation/abi.md](Documentation/abi.md#the-v1-freeze)). The node RPC
   frame is 1 (was 5), the extension contract's `API_LEVEL` 1 (was 6), the
   decision records' full and compact forms 1.0 (2.0). The loader refuses an

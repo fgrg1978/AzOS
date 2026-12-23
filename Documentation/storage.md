@@ -1141,16 +1141,24 @@ into a descriptor refuses a tree resource as the wrong kind of object.
 * **Rights.** `READ` on a directory is the right to look names up beneath it.
   Naming and writing are separate: an open that changes the tree
   (`OpenFlags::WRITE`, `CREATE` or `TRUNCATE`) needs a held tree
-  with `WRITE` that covers the resulting path (`write_tree_covers_open`). A row
+  with `WRITE` that covers the resulting path (`covering_tree`). A row
   that grants `/` read-only therefore reads anywhere and writes only under the
-  write trees it also holds. The ops that change the tree (`NODE_MKDIRAT`,
+  write trees it also holds: the directories of one row complete each other. A
+  directory that was minted (`NODE_SUBDIR`) or lent is judged by its own rights
+  alone (`sole_judge`): no other tree of the holder widens it, so a program lent
+  a directory read-only changes nothing through it, whatever its row grants.
+  This is a rule of handles. A Linux image run by the in-kernel personality
+  (`PERSONALITY_LINUX`) names files by absolute path, with no handle: there each
+  tree of its row counts, and a directory lent to it is where it starts, no limit. The ops that change the tree (`NODE_MKDIRAT`,
   `NODE_UNLINKAT`, `NODE_RENAMEAT`, `NODE_TRUNCATEAT`) name an entry beneath a
   directory handle too, and check the held tree on the path the name joins to:
   create, remove and rename need the directory the entry is in to lie strictly
   under a held tree's root, so a grant on `/fat` cannot remove `/fat`; truncate
   is checked against the file, which may be the tree's root itself or lie under
   it. Stat, readdir and statfs (`NODE_STATAT`, `NODE_READDIR`, `NODE_STATFS`)
-  need `READ` on the directory only. No op takes an absolute path.
+  need `READ` on the directory only. No op takes an absolute path. A mint asked
+  through a directory of the row for a right it lacks takes it from another tree
+  of the holder that covers the name, and hangs under that tree.
 
 ### The join
 

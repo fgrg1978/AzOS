@@ -332,16 +332,14 @@ CI_LX_FEATS=",$(python3 "$REPO_ROOT/tools/gate/gate_rows.py" --linux-features | 
 #@fn ci_robot_feats
 #@fn ci_lx_feats
 #@fn gate_defc
+#@fn x86_cell
 #@fn gate_hardened_defconfig
 #
-# The gate's two expanded configurations also turn on Kconfig BOOT_SELFTESTS
-# (off in every defconfig): the boot self-tests (`ipc-demo`, the `worker`
-# stress, aarch64 phase 3, the RVV bench, the trap
-# and tick self-tests, Zicboz, MSI-X, the network conformance probe) are what
-# many rows read, and with it every row boots the kernel it booted before the
-# self-tests became optional. `boot: no self-tests by default` boots each ISA
-# with it off. tools/gate/check_fast.sh writes the same two files the same way,
-# and the robot cells (gate_config) take it too.
+# Every cell also turns on Kconfig BOOT_SELFTESTS (off in every defconfig): the boot
+# self-tests (`ipc-demo`, the `worker` stress, aarch64 phase 3, the RVV bench, the trap
+# and tick self-tests, Zicboz, MSI-X, the network conformance probe) are what many rows
+# read. `boot: no self-tests by default` boots each ISA with it off.
+# tools/gate/check_fast.sh writes the same files the same way.
 # The gate's scenario volumes boot programs no product configuration enables (the
 # test and bench programs, the optional services), and the kernel binds only the
 # images the configuration enables (Kconfig USERSPACE_<NAME>): the gate asks for all,
@@ -349,10 +347,11 @@ CI_LX_FEATS=",$(python3 "$REPO_ROOT/tools/gate/gate_rows.py" --linux-features | 
 GATE_KCONFIG_EXTRA="CONFIG_BOOT_SELFTESTS=y
 CONFIG_BOARD_IO=y
 $(python3 "$REPO_ROOT/tools/build/gen_userspace_kconfig.py" --all-on)"
+GATE_CELLS="$AZOS_OUT/target/gate-cells"
 PRIMARY_DIR="${PRIMARY_DIR:-$AZOS_OUT/target/primary}"
 PRIMARY_CONFIG="${PRIMARY_DIR}/qemu.config"
-#@fn primary_config
-if primary_config; then
+#@fn gate_config
+if gate_config "$GATE_DEFC_RV" "$PRIMARY_CONFIG" CONFIG_BOARD_QEMU=y; then
     export KCONFIG_CONFIG="$PRIMARY_CONFIG"
 else
     echo "FATAL: could not expand config/defconfigs/${GATE_DEFC_RV}.config with python3 -m olddefconfig" >&2
@@ -360,16 +359,11 @@ else
 fi
 #@slot primary_config_applied
 
-# aarch64's own column, same reasoning. Before this, `a64_kbuild` set no
-# KCONFIG_CONFIG at all, so it inherited whatever ARCH_RISCV64 workspace
-# `.config` was checked out — confirmed live: the aarch64 target's
-# `generated.rs` carried `USER_STACK_SIZE_KB: usize = 16` (riscv64's
-# default) while `config/defconfigs/${GATE_DEFC_A64}.config` (ARCH_AARCH64) expands
-# to 32, the value the configured aarch64 build ships.
+# aarch64's own column, same reasoning: without it `a64_kbuild` takes what the workspace
+# `.config` says, riscv64's USER_STACK_SIZE_KB included.
 AARCH64_DIR="${AARCH64_DIR:-$AZOS_OUT/target/primary-aarch64}"
 AARCH64_CONFIG="${AARCH64_DIR}/qemu-aarch64.config"
-#@fn aarch64_config
-if ! aarch64_config; then
+if ! gate_config "$GATE_DEFC_A64" "$AARCH64_CONFIG" CONFIG_ARCH_AARCH64=y; then
     echo "FATAL: could not expand config/defconfigs/${GATE_DEFC_A64}.config with python3 -m olddefconfig" >&2
     exit 1
 fi
@@ -379,7 +373,6 @@ fi
 GATE_AARCH64_CONFIG="$AARCH64_CONFIG"
 ROBOT_PRIMARY_CONFIG="${PRIMARY_DIR}/qemu-robot.config"
 ROBOT_AARCH64_CONFIG="${AARCH64_DIR}/qemu-aarch64-robot.config"
-#@fn gate_config
 #@fn cap_mask_cfg
 # What ipctest's phase V prints once two tasks served one endpoint; a kernel with one server each prints another line.
 IPC_GROUP_LINE="[IPCTEST] V: PASS the group served and outlived its founder"
@@ -405,6 +398,17 @@ if ! gate_config "$GATE_LX_DEFC_RV" "$LX_PRIMARY_CONFIG" CONFIG_PERSONALITY_LINU
     echo "FATAL: could not expand the Linux cells ($GATE_LX_DEFC_RV, $GATE_LX_DEFC_A64, $GATE_LX_ROBOT_DEFC_RV, $GATE_LX_ROBOT_DEFC_A64)" >&2
     exit 1
 fi
+# x86_64's column: `make x86_64` expands these cells again from $GATE_CELLS into the same files (x86_cell).
+for gate_cell in "$GATE_DEFC_X86" "$GATE_ROBOT_DEFC_X86" "$GATE_LX_DEFC_X86" "$GATE_LX_ROBOT_DEFC_X86"; do
+    gate_config "$gate_cell" "$AZOS_OUT/build/x86_64-$gate_cell.config" CONFIG_ARCH_X86_64=y \
+        || { echo "FATAL: could not expand the x86_64 cell $gate_cell" >&2; exit 1; }
+done
+# The three columns enable the same programs, or a row of one ISA boots a program another ISA refuses.
+env GATE_KCONFIG_EXTRA="$GATE_KCONFIG_EXTRA" python3 "$REPO_ROOT/tools/gate/cell_programs.py" \
+    "$PRIMARY_CONFIG" "$AARCH64_CONFIG" "$AZOS_OUT/build/x86_64-$GATE_DEFC_X86.config" \
+    "$ROBOT_PRIMARY_CONFIG" "$ROBOT_AARCH64_CONFIG" "$AZOS_OUT/build/x86_64-$GATE_ROBOT_DEFC_X86.config" \
+    "$LX_PRIMARY_CONFIG" "$LX_AARCH64_CONFIG" "$AZOS_OUT/build/x86_64-$GATE_LX_DEFC_X86.config" \
+    "$LX_ROBOT_PRIMARY_CONFIG" "$LX_ROBOT_AARCH64_CONFIG" "$AZOS_OUT/build/x86_64-$GATE_LX_ROBOT_DEFC_X86.config" || exit 1
 # Every other cargo call of the kernel (the build matrix, a row's own `cargo
 # build`) is routed the same way by tools/gate/ci_cargo.py.
 export CI_ROBOT_FEATS CI_LX_FEATS
@@ -1645,8 +1649,7 @@ a64_kbuild "qemu" || true
 
 # ── A default image starts no boot self-test (Kconfig BOOT_SELFTESTS) ────────
 #
-# The gate turns BOOT_SELFTESTS on for every other row (`primary_config`,
-# `aarch64_config`); every defconfig leaves it off. This row builds the kernel
+# The gate turns BOOT_SELFTESTS on for every other row (`gate_config`); every defconfig leaves it off. This row builds the kernel
 # `make` builds from the plain defconfig and asserts two things:
 #   * the ELF links none of the self-tests' task bodies (llvm-nm); it must
 #     link `idle_task`, spelled the same way, so a query that went blind (no
@@ -3606,8 +3609,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
         # configuration into an image of its own (`x86_ktest_row_nodur`).
         # Without one, the gate's cell: generic, or robot when the features
         # close over `use-robot`, each expanded into its own file.
-        local def; def="$(gate_defc x86 "$1")"
-        logged make x86_64 X86_64_SELECT="$1" ${X86_KBUILD_ARGS:-X86_64_DEFCONFIG=config/defconfigs/$def.config X86_64_KCONFIG=$AZOS_OUT/build/x86_64-$def.config} && cp "${X86_KBUILD_OUT:-$AZOS_OUT/build/kernel-x86_64.elf}" "$2" \
+        logged make x86_64 X86_64_SELECT="$1" ${X86_KBUILD_ARGS:-$(x86_cell "$1")} && cp "${X86_KBUILD_OUT:-$AZOS_OUT/build/kernel-x86_64.elf}" "$2" \
             && builtin printf '%s\n' "$1" >"$2.features"
     }
     x86_qemu() { # x86_qemu <image> <log> <secs> <stop ERE or ""> [qemu args...]; sets X86_QRC
@@ -3787,7 +3789,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     #                               row above, so the table is what decides)
     x86_disk_prep() { # x86_disk_prep <disk target> <kernel copy> <disk copy> [kernel features]
         x86_kbuild "${4:-}" "$2" || { bad; echo "      make x86_64 did not build"; return 1; }
-        logged make "$1" || { bad; echo "      make $1 did not build"; return 1; }
+        logged make "$1" $(x86_cell "") || { bad; echo "      make $1 did not build"; return 1; }
         cp "$1" "$3"
     }
     #@slot x86_user_shell_row
@@ -4983,18 +4985,15 @@ PYEOF
     # `USH_MON=1`: a machine monitor of the row's own, for the script's `#mon ARGS` lines
     # (tools/gate/qemu_monitor.py: `#mon --until SHUTDOWN system_powerdown`). A command QEMU refuses,
     # or whose event never comes, is a red row, a canary's too.
-    # `LXTHR.ELF` built (`make lxthreads`, zig) and its volumes made.
-    lx_threads_ready() {
-        if [ -z "${LX_THREADS_STATE:-}" ]; then
-            LX_THREADS_STATE=no
-            mkdir -p "$CI_LOG_DIR"
-            if make -s lxthreads >"$CI_LOG_DIR/lxthreads-build.log" 2>&1 \
-               && make_disk $AZOS_OUT/build/disk-lxthr.img $AZOS_OUT/build/disk-aarch64-lxthr.img; then
-                LX_THREADS_STATE=yes
-            fi
-        fi
-        [ "$LX_THREADS_STATE" = yes ]
+    # This ISA's `LXTHR.ELF` built (zig) and its volume made.
+    lx_threads_ready() { # lx_threads_ready <rv|arm>
+        local elf=riscv64 vol=disk-lxthr.img
+        [ "$1" = rv ] || { elf=aarch64; vol=disk-aarch64-lxthr.img; }
+        mkdir -p "$CI_LOG_DIR"
+        make -s "$AZOS_OUT/build/lxthreads/lxthr-$elf.elf" >"$CI_LOG_DIR/lxthreads-build-$1.log" 2>&1 && make_disk "$AZOS_OUT/build/$vol"
     }
+    # The rows that boot that volume.
+    LX_THREADS_RE='^linux: (pthreads|pthreads tls canary|thread signal canary, leader only|tgkill canary, posted to the process|wait4 canary, signalled child exited|leader clear-tid canary|exec from a thread: dethread canary|writev one transfer canary|fork storm|fork storm canary)'
     # relibc's C hello (`make relibc-one`: zig, cbindgen, the relibc checkout)
     # and its volume, made before the rows' kernel, which compiles in
     # HELLOC.ELF's digest, from a cell that sets RELIBC (the plain QEMU cells do
@@ -5006,7 +5005,7 @@ PYEOF
             rv) isa=riscv64 vol=disk-relibc.img cfg="$PRIMARY_CONFIG" cell=("RELIBC_KCONFIG_riscv64=$PRIMARY_CONFIG") ;;
             arm) isa=aarch64 vol=disk-aarch64-relibc.img cfg="$AARCH64_CONFIG" cell=("RELIBC_KCONFIG_aarch64=$AARCH64_CONFIG") ;;
             x86) isa=x86_64 vol=disk-x86_64-relibc.img cfg="$AZOS_OUT/build/x86_64-$GATE_LX_DEFC_X86.config"
-                 cell=("X86_64_DEFCONFIG=config/defconfigs/$GATE_LX_DEFC_X86.config" "X86_64_KCONFIG=$cfg") ;;
+                 cell=("X86_64_DEFCONFIG=$GATE_CELLS/$GATE_LX_DEFC_X86.config" "X86_64_KCONFIG=$cfg") ;;
         esac
         mkdir -p "$CI_LOG_DIR"
         RELIBC_STATE="make relibc-one ISA=$isa failed; see $log"
@@ -5046,7 +5045,7 @@ PYEOF
             [ -f "$img" ] || cp "$AZOS_OUT/build/disk-$dsk.img.pristine" "$img"; cp "${USH_KERNEL:-$KERNEL}" "$kimg"
         elif [ "$isa" = x86 ]; then
             local xdef="${USH_X86_DEFCONFIG:-$CI_LOG_DIR/ush-x86-lxrt.defconfig}" xt xvol xcell
-            [ -n "${USH_X86_DEFCONFIG:-}" ] || { cat config/defconfigs/${GATE_LX_DEFC_X86}.config; echo "CONFIG_PERSONALITY_LINUX_RUNTIME=y"; } >"$xdef"
+            [ -n "${USH_X86_DEFCONFIG:-}" ] || { cat $GATE_CELLS/${GATE_LX_DEFC_X86}.config; echo "CONFIG_PERSONALITY_LINUX_RUNTIME=y"; } >"$xdef"
             xt="$(basename "$xdef" .defconfig)"
             # The kernel and its volume are made from one configuration: the default one, newer
             # than the images, would rebuild them after the kernel took their digests.
@@ -5509,10 +5508,10 @@ cat RTOUT.TXT"
         # runs in the same address space. Canary `threads-tls-canary`: a new
         # thread keeps its creator's thread pointer, so musl's thread-local
         # storage (and its thread descriptor) is the creator's.
-        if lx_threads_ready; then
+        if ! ci_wants_re "$LX_THREADS_RE \\($ush_isa\\)\$" || lx_threads_ready "$ush_isa"; then
             #@slot linux_pthreads_ush_isa
         else
-            skip_row "linux: pthreads ($ush_isa)..."; printf "  %-26s%s\n" "linux: pthreads ($ush_isa)..." "SKIP (make lxthreads failed; see $CI_LOG_DIR/lxthreads-build.log)"
+            skip_row "linux: pthreads ($ush_isa)..."; printf "  %-26s%s\n" "linux: pthreads ($ush_isa)..." "SKIP (make lxthreads failed; see $CI_LOG_DIR/lxthreads-build-$ush_isa.log)"
         fi
         #@slot linux_fork_child_mprotect_is_private_ush_isa
     done
@@ -5726,7 +5725,7 @@ cat RTOUT.TXT"
     con_kernel() { # con_kernel <rv|arm|x86> <tag> <features> [CONFIG_X=v...] -> prints the image path
         local isa="$1" tag="$2" feats="$3"; shift 3
         local dir="$AZOS_OUT/target/con-$tag-$isa" base tmp cfg elf img l k
-        case "$isa" in rv) base="$PRIMARY_CONFIG" ;; arm) base="$AARCH64_CONFIG" ;; *) base="$REPO_ROOT/config/defconfigs/${GATE_DEFC_X86}.config" ;; esac
+        case "$isa" in rv) base="$PRIMARY_CONFIG" ;; arm) base="$AARCH64_CONFIG" ;; *) base="$GATE_CELLS/${GATE_DEFC_X86}.config" ;; esac
         mkdir -p "$dir"; cfg="$dir/con.config"; tmp="$(mktemp -d)"
         cp "$base" "$tmp/c.config"
         for l in "$@"; do

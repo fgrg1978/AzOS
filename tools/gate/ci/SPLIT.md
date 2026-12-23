@@ -62,7 +62,7 @@ area/gate-console.sh     ^ci_console_.*$
 area/gate-bench.sh       ^(ci_time_row|ci_phase.*|ci_slowest|ci_kcache_report)$
 area/gate-ledger.sh      ^(ci_ledger|ci_triage_report|ok|bad|skip_row|ci_fail_note|logged)$
 area/gate-rows.sh        ^(par_row|ci_row.*|ci_wants.*|ci_isa_wanted|ci_key_isa|ci_skip_rows|ci_tier_skips|ci_table_dropped|fast_.*|companion_peer_required|host_job|host_cargo|test_host.*|host_canary_row)$
-area/gate-core.sh        ^(qgrep|refuse_icloud_duplicates|gate_disk_free_gb|kconf_val|kbuild|build|board_isa|build_board|(fleet|embedded|board)_config.*|(primary|aarch64|gate|linkrel)_config|ci_robot_feats|ci_lx_feats|gate_defc|gate_hardened_defconfig|cap_mask_cfg|ipc_group_cfg|ci_kb_.*|ci_kflush|ci_kernel_gone|a64_kbuild.*|a64_first_diagnostic|par|par_.*|ci_clone|ci_marker|ci_kernel_check.*|a64_kernel_check|x86_kernel_check|qemu_run|kq|isa_guard)$
+area/gate-core.sh        ^(qgrep|refuse_icloud_duplicates|gate_disk_free_gb|kconf_val|kbuild|build|board_isa|build_board|(fleet|embedded|board)_config.*|(gate|linkrel)_config|ci_robot_feats|ci_lx_feats|gate_defc|x86_cell|gate_hardened_defconfig|cap_mask_cfg|ipc_group_cfg|ci_kb_.*|ci_kflush|ci_kernel_gone|a64_kbuild.*|a64_first_diagnostic|par|par_.*|ci_clone|ci_marker|ci_kernel_check.*|a64_kernel_check|x86_kernel_check|qemu_run|kq|isa_guard)$
 area/gate-rows.sh        .
 ```
 

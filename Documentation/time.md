@@ -215,7 +215,7 @@ Source: `userspace/services/ntpd/src/main.rs`, `wire.rs`, `select.rs`, `servers.
 
 `PTPD.ELF` (`userspace/services/ptpd`) is a ring-3 PTP slave. Its topology row is its whole authority: `WRITE` on the `clock.ptp` and `clock.ptp.pinned` endpoints, the kernel's view of the `[clock]` row (`MemObj inspect.clock`) and the sockets its transport needs.
 
-* **Transport.** IEEE 1588 over UDP, the multicast group 224.0.1.129, port 319 (event) and 320 (general). Raw-Ethernet (802.1AS) is not part of the daemon's transport: it needs a packet socket, which the kernel keeps to itself.
+* **Transport.** IEEE 1588 over Ethernet (EtherType 0x88F7) on the NIC queue the row grants (Kconfig `PTPD_NIC_QUEUE`), with timestamps taken at the driver. Without a queue, or when the kernel refuses it, IEEE 1588 over UDP, the multicast group 224.0.1.129, port 319 (event) and 320 (general), with software timestamps. The 802.1AS profile is not part of the daemon: it has no peer-delay messages.
 * **Domain.** `ptp_domain` of the node's `[clock]` row, published by the kernel as `clock/ptp_domain` (with `clock/masters` and `clock/trusted` when the row lists them) in the `inspect.clock` view region (Kconfig `PTPD`; the built-in topology declares `PTPD_DOMAIN`, default 0). A node whose row declares none takes no part: the daemon says so and ends.
 * **Masters.** The `[clock]` row may list `masters` (grandmaster `clockIdentity`, 16 hex digits each, at most 8): an Announce from another grandmaster selects nothing and is said once. Without the key any grandmaster may follow; a list the daemon cannot read follows none. `trusted` names the grandmasters whose samples go out under `clock.ptp.pinned`, so their steps take no budget; each must also be in `masters` when that is declared. The identity is not authenticated on the wire: the list keeps a stray or misconfigured master out, and a node on the segment that copies a listed identity is what the step budget bounds. Authenticated time is l2-time-07.
 * **Trust.** Master selection uses PTP messages in the configured domain that carry no authentication. A deployment that enables PTP trusts the network segment carrying those messages, up to the step budget; only a pinned grandmaster is outside it.
@@ -282,8 +282,9 @@ ticks: the idle keepalive is a quarter of the timeout, and a busy hart 0
 kicks once per tick, so a smaller timeout resets a machine under ordinary load.
 Three places enforce it:
 
-- `config set watchdog_ms N` with `N` under 100 is refused (`Invalid`), and a
-  CONFIG.INI value under 100 is replaced by the 500 ms default, with a boot warning.
+- `config set watchdog_ms N` with `N` outside 100 to 60000 is refused (`Invalid`). A
+  CONFIG.INI value outside it is not taken: the 500 ms default stays, and the boot starts
+  latched and names the key ([configuration](config.md)).
 - `azos_actuation::watchdog::armed_timeout_ms` raises the configured value to
   four ticks (`timer_arm::watchdog_floor_ms`) before every arm, at boot and after
   a runtime `config set`.

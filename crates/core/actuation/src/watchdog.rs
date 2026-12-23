@@ -214,10 +214,6 @@ pub fn armed_timeout_ms(configured_ms: u32) -> u32 {
 /// The boot CPU's last step before it enters the scheduler.
 pub fn hw_init() {
     crate::estop::set_boot_done(true);
-    if let Some(refused) = azos_config::cfg_watchdog_refused_ms() {
-        azos_records::kwarn!("[WDT] watchdog_ms={} is under the floor {} ms: the default {} ms stands",
-                             refused, azos_config::WATCHDOG_MS_FLOOR, azos_config::WATCHDOG_MS_DEFAULT);
-    }
     let wdt_ms = armed_timeout_ms(azos_config::CFG_WATCHDOG_MS.load(Ordering::Relaxed));
     azos_wdt::wdt_init(wdt_ms);
     if azos_wdt::wdt_has_hardware() {

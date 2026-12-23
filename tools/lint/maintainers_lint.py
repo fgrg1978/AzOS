@@ -88,6 +88,8 @@ FLAT_HEADER = (
     "# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
     "# SPDX-FileCopyrightText: 2026 Fernando Rodriguez\n"
     f"# Generated from {SHARDS}/ by tools/lint/maintainers_lint.py --write-flat: do not edit.\n"
+    "# Each row gives a path and the area of the system it belongs to.\n"
+    "# An area is a part of the system, not a person or an account.\n"
 )
 
 

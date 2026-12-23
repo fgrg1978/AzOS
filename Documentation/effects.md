@@ -269,7 +269,7 @@ shared by every domain with an actuator.
   a drone always has the first: an image without the stop pin's driver (`KILL_SWITCH`)
   does not build (`azos_config::limits::drone_stop_refusal`), and a board where no pin
   is read, because CONFIG.INI names none (`estop_gpio_pin`) or the controller did not
-  take it, does not arm (`landing::ArmRefusal::NoStopPin`, answered `NO_RESOURCE`).
+  take it (which latches the e-stop as well), does not arm (`landing::ArmRefusal::NoStopPin`, answered `NO_RESOURCE`).
   No program takes that stop away from a machine that is live, whatever right it holds.
   A drone is live while it flies; any machine is, from the first write that moves a
   wheel or the payload to the next time the latch is taken, the pauses between two moves
@@ -1006,7 +1006,9 @@ The row's `level` is a ceiling (`azos_common::envelope`):
   (never asked about: for IPv4 loopback and the node's own addresses, for IPv6
   `::1`): the connect, or an unconnected `sendto` once per change of
   destination (the socket remembers the last destination it was cleared to); an
-  IPv6 socket is asked once, at its connect. The destination class is
+  IPv6 socket is asked once, at its connect. A name a program has the
+  kernel's resolver look up counts as its datagram to the name server
+  ([network.md](network.md#dns)). The destination class is
   link (link-local, link-scoped multicast, limited broadcast), private
   (RFC 1918, 100.64/10), public, or special (multicast a router forwards,
   240/4, the unspecified address), which only a `full` row reaches

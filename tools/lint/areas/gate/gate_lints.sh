@@ -29,3 +29,6 @@ lint "ok anchor lint" && { printf "  %-26s" "ok anchor lint..."; if out="$(pytho
 # gate-slot: facade_bypass 450
 # A riscv64 boot leaves the Zkr hart only with `--no-zkr`, and each such place is listed with its reason.
 lint "zkr opt-out lint" && { printf "  %-26s" "zkr opt-out lint..."; if out="$(python3 tools/gate/zkr_optout_lint.py --self-test 2>&1 && python3 tools/gate/zkr_optout_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# gate-slot: facade_bypass 460
+# The three ISAs' cells of the gate enable the same programs.
+lint "gate cells agree" && { printf "  %-26s" "gate cells agree..."; if out="$(python3 -B tests/host/gate-tools-tests/test_cell_programs.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }

@@ -1353,6 +1353,14 @@ pub const ESTOP_ACTION_POWER_DOWN: u8 = 23;
 /// `detail` is the device, `kind << 16 | subject`. A drone in the air lands first. It latches.
 pub const ESTOP_ACTION_SAFE_STATE_REFUSED: u8 = 24;
 
+/// `SAFETY_ESTOP` code of the stop when a setting that a person's stop or its watcher depends on is there and is not in force: the boot starts latched.
+/// `detail` is a bit per key (`azos_config::cfg_protections_refused`), [`STOP_SETTING_PIN_UNREAD`] or [`STOP_SETTING_TOPOLOGY`]. It latches.
+pub const ESTOP_ACTION_STOP_SETTING: u8 = 27;
+/// `estop_gpio_pin` names a line that nothing reads: the controller did not take it, or the image has no kill switch.
+pub const STOP_SETTING_PIN_UNREAD: u32 = 1 << 30;
+/// The signed topology of a device that accepted one before was refused, and the fence's sources, the battery rows and the safe states in it.
+pub const STOP_SETTING_TOPOLOGY: u32 = 1 << 31;
+
 /// Does a stack-canary pass that found `ok` of `total` canaries intact latch
 /// the e-stop? Not while the latch holds: a corrupt stack would otherwise repeat the stop and its record every pass.
 pub const fn stack_overflow_needs_latch(ok: usize, total: usize, latched: bool) -> bool {

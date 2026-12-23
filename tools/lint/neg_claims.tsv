@@ -10,7 +10,7 @@ Documentation/memory.md	never offered.	crates/core/mm/src/vmm_user.rs crates/cor
 Documentation/network.md	The parts not served say so.	crates/core/syscall/src/net_cap.rs
 Documentation/network.md	is not served to ring 3;	crates/core/syscall/src/net_cap.rs
 Documentation/security.md	A refused interface is never offered to a driver	crates/drivers/usb/src/admit.rs
-Documentation/services.md	802.1AS over raw Ethernet is not served	userspace/services/ptpd/src/link.rs
+Documentation/services.md	The 802.1AS profile is not served	userspace/services/ptpd/src/wire.rs
 Documentation/services.md	of the interface is not served	userspace/services/infsrv/src/service.rs
 Documentation/storage.md	a sealed volume is never served as a plain one	kernel/src/boot/azvol.rs
 Documentation/time.md	is not served and the Linux	crates/core/linux-abi/src/lib.rs

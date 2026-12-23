@@ -186,13 +186,13 @@ class X86Build(unittest.TestCase):
             Path(d, "make").write_text("#!/bin/sh\n" + make)
             Path(d, "make").chmod(0o755)
             Path(d, "build").mkdir()  # out-dir-lint: ok (a scratch tree)
-            pieces = [shell_function("ci_check.sh.in", "x86_kbuild"),
+            pieces = [shell_function("ci_check.sh.in", "x86_kbuild"), shell_function("area/gate-core.sh", "x86_cell"),
                       *(shell_function("area/gate-ledger.sh", f) for f in ("ok", "bad", "ci_fail_note", "logged"))]
             script = ("PASS=0; FAIL=0; par_shared() { :; }; gate_defc() { echo generic; }; ci_console_judge() { :; }\n"
                       "ci_console_drop() { :; }; ci_time_row() { :; }\n" + "\n".join(pieces) +
                       '\nx86_kbuild "" "$AZOS_OUT/k" && ok || { bad; echo "      did not build"; }; bad\n'
                       '[ -f "$AZOS_OUT/k" ] && echo KERNEL; [ -f "$AZOS_OUT/build-setup.log" ] && echo LOG; exit 0')
-            r = bash(script, {"AZOS_OUT": d, "CI_LOG_DIR": d, "PATH": d + ":/usr/bin:/bin"})
+            r = bash(script, {"AZOS_OUT": d, "CI_LOG_DIR": d, "GATE_CELLS": d, "PATH": d + ":/usr/bin:/bin"})
         return r.stdout
 
     def test_a_failed_build_shows_the_compiler_error_once(self):

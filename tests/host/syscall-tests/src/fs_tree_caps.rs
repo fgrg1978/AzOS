@@ -504,7 +504,7 @@ fn a_read_directory_admits_only_a_read_only_open() {
 /// climbs out of `fat` and back into `dev` is refused before the filesystem is
 /// asked, and reads work everywhere.
 ///
-/// **Canary.** Skip `write_tree_covers_open` in `sys_file_openat_typed`: the
+/// **Canary.** Skip `covering_tree` in `sys_file_openat_typed`: the
 /// three refused opens reach the filesystem.
 #[test]
 fn a_read_only_root_writes_only_beneath_a_write_tree() {

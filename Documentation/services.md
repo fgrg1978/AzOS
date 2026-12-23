@@ -16,7 +16,7 @@ Source: `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs`
 - **A row, named after the image.** The kernel seeds a spawned image's capabilities from
   the topology row named after it (an upper-case 8.3 name such as `NAMESD.ELF`).
   The built-in topology (`default_minimal` in `crates/core/topology/src/builder.rs`)
-  holds the rows below; a signed `CAPS.TOML` writes its own. A row is the program's
+  holds the rows below; a signed `CAPS.TOM` writes its own. A row is the program's
   whole authority: spawning another program lends it only the descriptors the spawner
   moves to it.
 - **A system-call filter.** Each image has a profile bound to the SHA-256 of its image
@@ -94,13 +94,13 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `INPUTD.ELF` | `userspace/services/inputd` | with Kconfig `INPUTD` | `endpoint.input` (`Input`) | | RW+transfer `endpoint.input` (R serves it; W+transfer is the source of its warrants), RWM `MemObj input.focus` |
 | `COMPSRV.ELF` | `userspace/services/compositor` | with Kconfig `COMPOSITOR` | `endpoint.compositor` (`Compositor`) | `display.0`, `endpoint.input` (trusted), `endpoint.decisions` | R+W+transfer `endpoint.compositor` (R serves it; W+transfer is the source of its windows' rights), RWX `display.0`, WX `endpoint.input` (the kernel badges it as the trusted surface's), W `endpoint.decisions` (where `DECISD.ELF` runs) |
 | `WHY.ELF` | `userspace/services/why` | by the shell | nothing | `endpoint.decisions`, `endpoint.rpc-decisions` | W both, R `entropy`, R `/fat` (its own directory: the crash dumps on the volume), R+M `MemObj inspect.public` (Kconfig `INSPECT`, not under `CONSOLE_LOCKDOWN`) |
-| `PKGD.ELF` | `userspace/services/pkgd` | every hardware class but embedded | `endpoint.packages` (`Packages`) | `ota`, a pinned HTTPS source (a TCP socket, by its seccomp profile) | R `endpoint.packages`, RW `/fat/PKG`, R `ota`, R `entropy`, R `/fat` (its own directory: the signed topology it judges a package against; `/fat/PKG` beneath it is its write tree) |
+| `PKGD.ELF` | `userspace/services/pkgd` | every hardware class but embedded, with Kconfig `BOOT_SLOTS` | `endpoint.packages` (`Packages`) | `ota`, a pinned HTTPS source (a TCP socket, by its seccomp profile) | R `endpoint.packages`, RW `/fat/PKG`, R `ota`, R `entropy`, R `/fat` (its own directory: the signed topology it judges a package against; `/fat/PKG` beneath it is its write tree) |
 | `PKG.ELF` | `userspace/services/pkg` | by the shell | nothing | `endpoint.packages` | W `endpoint.packages`, `ROOT_RO` (it opens the package file the user names) |
 | `RPCSRV.ELF` | `userspace/services/rpcsrv` | with Kconfig `RPC_PEER_NODE` set | `endpoint.rpc-*` proxies | the real endpoints it exports | R `endpoint.rpc-decisions`, W+transfer `endpoint.decisions` (export-only: the kernel's sticky badge), R `entropy`, R `linkkey` (`node_dh` only), R+M `MemObj inspect.rpc` |
 | `RPCQUIC.ELF` | `userspace/services/rpcquic` | with Kconfig `RPC_QUIC` | nothing | UDP to `rpcsrv`, QUIC to the peer | R `entropy` |
 | `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions` (export-only), R `entropy` and `linkkey` (`node_dh`, `peer_pk`); `export_decisions = true` |
 | `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions` (export-only), R `entropy`, R `linkkey` (`node_dh`, `peer_pk`), R+M `MemObj inspect.mcp`; `export_decisions = true` |
-| `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock.ptp`, R+M `MemObj inspect.clock` |
+| `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock.ptp`, W `clock.ptp.pinned`, R+M `MemObj inspect.clock`; with `PTPD_NIC_QUEUE`: RW `nicq.eth<N>.0` |
 | `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default n in every profile); admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), RW `/fat` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
 | `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default y outside the development profile, where the native shell is the console program) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, `first_user` and `login_drop`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
 | `AUDIOD.ELF` | `userspace/services/audiod` | Kconfig `AUDIOD` | `endpoint.audio` (`Sound`) | `sound.0` | R `endpoint.audio`, RW `sound.0`, W `time` (the mixer thread's own deadline reservation, Kconfig `AUDIOD_PUMP_*`); the row itself is best effort, its calls served on `azos_srv` |
@@ -118,7 +118,7 @@ The interfaces the services share, from `userspace/lib/`:
 | `Terminal` | `0x5445_524D` | `userspace/lib/term` | `size`, `set_size`, `set_mode`, `set_echo`, `set_foreground`, `set_prompt`, `begin_line`, `redraw`, `read_event`, `line_chunk`, `history`, `hangup` |
 | `Decisions` | `0x4445_4349` | `userspace/lib/decisions` | `query`, `get`, `sealed`, `resolve` |
 | `Login` | `0x4C4F_474E` | `userspace/lib/login` | `state`, `login`, `end`, `first` |
-| `Packages` | `0x504B_4753` | `userspace/lib/packages` | `admit`, `install`, `remove`, `installed`, `update`, `fetch`, `fetch_update` |
+| `Packages` | `0x504B_4753` | `userspace/lib/packages` | `admit`, `install`, `remove`, `installed`, `update`, `fetch`, `fetch_update`, `refresh`, `outdated`, `upgrade` |
 | `Input` | `0x494E_5054` | `crates/core/devif/src/input.rs` | `take_focus`, `release`, `trusted`, `status` |
 | `Compositor` | `0x434D_5053` | `userspace/lib/compositor` | `attach`, `detach`, `status` |
 
@@ -239,7 +239,7 @@ rights on `TOOLBOX.ELF` and `COREUTIL.ELF`, its scratch read-write and `ROOT_RO`
 | `ntp` | the SNTP client's server and last exchange (`Net::ntp_status`) and, from `Clock::status`, the clock discipline's state |
 | `beep [MS]` | a short tone, through `audiod` or straight on `sound.0` (see [audiod](#audiod)) |
 | `input`, `window` | the input server's and the compositor's clients (see [inputd](#inputd), [compositor](#compositor)) |
-| `vm list`, `vm start ROW [--image NAME] [--cpus N] [--mem MIB]` (ROW a row number or a kernel image name), `vm stop ID`, `pause`, `resume`, `console` | a guest, through the monitor's `VmCtl` (Kconfig `HV`; the name server lends `endpoint.vmctl`) |
+| `vm list`, `vm start ROW [--cpus N] [--mem MIB]` (ROW a row number or a kernel image name; `--image NAME` in its place names an image on row 0), `vm stop ID`, `pause`, `resume`, `console` | a guest, through the monitor's `VmCtl` (Kconfig `HV`; the name server lends `endpoint.vmctl`) |
 
 `COREUTIL.ELF` is the multicall image of the basic utilities (`userspace/lib/coreutils`; see
 [the shell design](design/user-shell.md#basic-utilities)), dispatched on `argv[0]`:
@@ -501,7 +501,8 @@ actuation telemetry event is module `@telemetry`, `kind=K flags=F payload=<hex>`
 the newest record a budget held back written at the period's end with the count, none when it is
 0) to the
 open file of a ring of
-`LOG/KLOGn.TXT`: one append and one `fsync` per period, never one per line. A file that would
+`LOG/KLOGn.TXT`: a period's lines go out in batches of up to 4 KiB, each an append and
+an `fsync`, never one per line. A file that would
 pass `LOGD_FILE_KB` is followed by the next of `LOGD_FILES_KEEP`, which is truncated, so
 the log takes at most `LOGD_FILES_KEEP x LOGD_FILE_KB` of the volume. Each file opens
 with a line `file N`, N one more than the file before it: the sequence numbers start
@@ -529,7 +530,7 @@ gets, the SDK (`userspace/lib/audit`) and libsys. Its row has the auditor role
 (`auditor = true`) and the grant a vendor's row asks for: `MemObj klog.sec` (`READ|MAP`), its
 tree `/fat/AUDIT` and the read-only root. Every `AUDREF_PERIOD_MS` it reads the security ring
 with a cursor of its own and appends every record, unfiltered and in order, to a ring of
-`SECn.TXT` files, one append and one `fsync` a period, in the line `logd` writes; the files
+`SECn.TXT` files, in batches of up to 4 KiB with an `fsync` each, in the line `logd` writes; the files
 rotate by `AUDREF_FILE_KB` and `AUDREF_FILES_KEEP`, apart from the kernel log's, so the security
 history outlives the kernel log's rotation. `make seclog-verify SECLOG_EXPORT="<dir>/SEC*.TXT"`
 reads them unchanged (name the files: the verifier takes `KLOG*.TXT` alone from a directory).
@@ -936,15 +937,16 @@ it starts, so a login is held to a human session's envelope.
 Source: `userspace/services/ptpd/src/main.rs`, `userspace/services/ptpd/src/port.rs`,
 `userspace/services/ptpd/src/wire.rs`, `userspace/services/ptpd/src/bmc.rs`.
 
-An IEEE 1588 slave over UDP (multicast group 224.0.1.129, ports 319 and 320) with software
-timestamps. It follows the best master it hears, measures the wall clock against it, and
+An IEEE 1588 slave. On the NIC queue its row grants (Kconfig `PTPD_NIC_QUEUE`) it runs over
+Ethernet, with the timestamps the queue takes at the driver; without one it runs over UDP
+(multicast group 224.0.1.129, ports 319 and 320) with software timestamps. It follows the best master it hears, measures the wall clock against it, and
 offers each measurement to the kernel's `Clock` interface (`Clock::sample`, source PTP);
 the kernel's discipline decides whether to filter, slew or step. The row grants `W` on
 `clock.ptp` and `clock.ptp.pinned` and its view of the `[clock]` row (`MemObj inspect.clock`). The domain is the `ptp_domain` of the
 topology's `[clock]` row, whose `masters` list names the grandmasters it may follow and `trusted` the ones whose
 samples go out under `clock.ptp.pinned`; a node whose row declares none takes no part and the program
-says so and ends. 802.1AS over raw Ethernet is not served, because a packet socket belongs
-to the kernel.
+says so and ends. The 802.1AS profile is not served: the daemon measures the delay end to end
+and has no peer-delay messages.
 
 ## audiod
 

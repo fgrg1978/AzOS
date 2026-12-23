@@ -47,11 +47,13 @@ Next: [structure.md](structure.md) for the directory map.
 There is no ambient root. A task reaches an object only through a handle in
 its own capability table.
 
-- **Handle format.** A handle is a `u32`: a 6-bit type tag (4-bit kind plus
-  2-bit class), a 16-bit generation and a 10-bit slot index. A stale handle is
+- **Handle format.** A handle is one register word (`HandleWord`), and its low 32
+  bits hold the layout: a 6-bit type tag (4-bit kind plus 2-bit class), a 16-bit
+  generation and a 10-bit slot index. A word with a higher bit set names nothing. The
+  rights are in the table, not in the handle. A stale handle is
   refused (`CapStale`); a slot past its last generation restarts behind a sweep.
-- **Kinds.** `CapKind` has nine kinds plus `Null`: `Endpoint`, `MemObj`, `Queue`, `Port`,
-  `Domain`, `Node`, `Device`, `Log`, `Thread`.
+- **Kinds.** `CapKind` has ten kinds plus `Null`: `Endpoint`, `MemObj`, `Queue`, `Port`,
+  `Domain`, `Node`, `Device`, `Log`, `Thread`, `Net`.
 - **Rights.** `CapPerms` has six bits: `READ`, `WRITE`, `EXEC`, `DUP`,
   `TRANSFER`, `MAP`. Copying a handle needs `DUP`; giving it to another domain
   also needs `TRANSFER`.
@@ -65,10 +67,11 @@ its own capability table.
   controls). The kernel serves the interface itself for a driver it hosts; a
   ring-3 driver serves the same trait from its own endpoint, and the client
   stub does not know which (`crates/core/devif`).
-- **Where capabilities come from.** At boot the kernel loads a signed topology
-  (`CAPS.TOM` with its `CAPS.SIG`, plus `SCHED.TOM`, which the signed file binds
-  by SHA-256). Every task spawned afterwards takes its capability table and
-  scheduling class from that structure. The signature (Ed25519) is over the raw
+- **Where capabilities come from.** At boot the kernel installs a topology: the
+  signed files (`CAPS.TOM` with its `CAPS.SIG`, plus `SCHED.TOM`, which the signed
+  file binds by SHA-256) or the one built into the image. Kconfig chooses:
+  built-in only, signed if present and valid, or signed required. Every task spawned afterwards takes its capability table and
+  scheduling class from that structure. The signature of the files (Ed25519) is over the raw
   file bytes. The topology is immutable once installed
   (`crates/core/topology`).
 - **Per-image filters.** A task's syscall filter is a bitmap plus a word naming
@@ -95,7 +98,7 @@ call. Native file data goes through `SYS_INVOKE` ops, one per transfer;
 | Family | Calls |
 |---|---|
 | Handles | `SYS_CAP_INFO`, `SYS_CAP_CLOSE`, `SYS_CAP_DERIVE`, `SYS_CAP_REVOKE` |
-| Domain and threads | `SYS_SPAWN_EX`, `SYS_THREAD_CREATE`, `SYS_THREAD_EXIT`, `SYS_EXIT`, `SYS_STOP` |
+| Domain and threads | `SYS_SPAWN_EX`, `SYS_THREAD_CREATE`, `SYS_THREAD_EXIT`, `SYS_EXIT`, `SYS_STOP`, `SYS_GETPID` |
 | Time and scheduling | `SYS_YIELD`, `SYS_SLEEP_UNTIL`, `SYS_SCHEDCTL` |
 | Memory objects | `SYS_MO_CREATE`, `SYS_MO_MAP`, `SYS_MO_UNMAP` |
 | IPC | `SYS_IPC_CALL`, `SYS_IPC_ACCEPT`, `SYS_IPC_REPLY`, `SYS_IPC_REPLY_ACCEPT`, `SYS_IPC_REPLY_DELEGATE` |
@@ -226,8 +229,9 @@ sources the fragments in `config/`, and `.config` is generated output.
   role). A value set by hand wins over the preset; presets never `select`.
   Defconfigs are in `config/defconfigs/`.
 - **Userspace programs are generated into the menu.** `tools/build/gen_userspace_kconfig.py`
-  runs at every parse, so a program directory added to `userspace/` shows up at
-  the next configuration.
+  runs at every parse, so a program directory added under `userspace/services`,
+  `userspace/drivers`, `userspace/tests` or `userspace/bench` shows up at the next
+  configuration.
 - **Outputs stay out of the checkout.** Build products go under `$AZOS_OUT`
   (`mk/vars.mk`, `tools/lib/out_dir.py`).
 
@@ -250,8 +254,9 @@ The same kernel crate builds for riscv64, aarch64 and x86_64.
   (`kernel/src/boot/early.rs`), which owns the common steps and their order
   and calls the hooks of the kernel's `ArchEntry` implementation where the
   ISAs differ. The early-boot hooks are required, so a new ISA
-  cannot leave a step out silently; only `pmm_floor` and
-  `reserve_firmware_table` have defaults, for the case riscv64 and aarch64 share. Hooks are `#[inline(always)]` on a zero-sized type:
+  cannot leave a step out silently; only `pmm_floor`,
+  `reserve_firmware_table` and `text_final` have defaults, for an ISA with nothing
+  of its own to do there. Hooks are `#[inline(always)]` on a zero-sized type:
   no `dyn`, no table.
 - **One trap layer.** `crates/core/syscall/src/trap/` holds the syscall flow, fault policy
   and interrupt bracket once; each ISA supplies its frame, trap entry asm and

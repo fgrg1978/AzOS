@@ -129,7 +129,7 @@ grants and the streams lent to it, nothing else of the parent.
 | `Stdio::null()` | the stream is not lent: input is at its end, output is dropped by `std` | `Unsupported` for one output while the other goes to the console, which is lent whole |
 | `Stdio::from(File)` | the file is moved, and the child begins at its place in it | one child: a second `spawn` of the same `Command` is `InvalidInput` |
 | `Command::env*` | none: the native contract has no environment | `spawn` answers `Unsupported` |
-| `Command::current_dir` | the directory becomes the child's root (`Role::Dir`): its absolute names are beneath it | the child's row must say `receives_dir` |
+| `Command::current_dir` | the directory becomes the child's root (`Role::Dir`): its absolute names are beneath it. It is lent with write where the parent may write there, whether or not the child's row has any | the child's row must say `receives_dir` |
 | `Child::wait`, `try_wait` | `DOMAIN_WAIT` on the child's handle, with no limit or no wait | a stop request to the waiting process ends the wait as `Interrupted` |
 | `Child::kill` | `SYS_STOP`, by force. There are no signals | |
 | `ExitStatus` | the child's exit note: `code()` is `None` when it was stopped, or ended by a fault, a refused call or a limit | |

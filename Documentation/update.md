@@ -26,7 +26,7 @@ The code is the `azos_ota` crate (`crates/core/ota`), the installer service
 Source: `crates/core/ota/src/lib.rs`, `crates/core/ota/src/pure.rs`,
 `kernel/src/boot/ota.rs`, `crates/core/recovery/src/lib.rs`.
 
-The boot volume holds two kernel slots and one recovery slot:
+The boot volume has room for two kernel slots and one recovery slot, under these names:
 
 | File | Meaning |
 |------|---------|
@@ -35,6 +35,11 @@ The boot volume holds two kernel slots and one recovery slot:
 | `KERN_R.BIN`, `KERN_R.SIG` | The recovery slot R. OTA never writes it; `ota_inactive_slot_pure` never returns it. In a `SECURE_BOOT_ENFORCED` build, boot steering selects it when the running slot fails secure-boot verification and R's own signature verifies. |
 | `BOOTMETA.A`, `BOOTMETA.B` | The boot record, two files |
 | `BOOTMETA` | The same record as plain INI with no sequence number or CRC, rewritten after every record write for U-Boot (`tools/image/boot.cmd`, `env import -t`), which picks the slot it loads from this file |
+
+A new volume does not hold all of them. It starts with the plain `BOOTMETA`, and an x86_64 EFI volume
+built with `BOOT_SLOTS` also with `KERN_A.BIN` (and `KERN_A.SIG` where the build signs it).
+`BOOTMETA.A` and `BOOTMETA.B` appear as the record is written, an update writes the files of the slot
+it installs, and the recovery slot is there only if whoever prepares the device puts it there.
 
 **The boot record** (`BootMeta`) is INI text: `active_slot` (`a`, `b` or `r`),
 `boot_count`, the confirmed-boot counter `good`, `last_good`, per-slot firmware version, image size and CRC-32,

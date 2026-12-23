@@ -1453,3 +1453,43 @@ spawn-untold-kept	crates/core/syscall/src/spawn_handoff.rs	                crate
 libsys-moving-stale	crates/core/libsys/src/ipc.rs	match d.caps[0].handle_word().and_then(Cap::from_raw) {	match None::<Cap<T>> {	libsys-tests	failed_move_hands_the_new_handle_back	-
 libsys-spawn-returned-kept	crates/core/libsys/src/domain.rs	        super::spawn::close_returned(req, &sent);\n	        let _ = &sent;\n	libsys-tests	failed_spawn_closes_what_came_back	-
 abichild-wait-kept-note-first	userspace/tests/abichild/src/notes.rs	        let (got, note) = reap()?;\n	        let (got, note) = self.take_first().map_or_else(reap, Ok)?;\n	libsys-tests	leftover_child_hides_no_other	-
+lent-dir-other-tree-widens	crates/core/syscall/src/handlers.rs	    Ok((!azos_caps::cap_store::is_granted_tree(tid, dir)).then_some(dir))	    Ok((!azos_caps::cap_store::is_granted_tree(tid, dir) && false).then_some(dir))	syscall-tests	lent_dir_judges_alone	-
+lent-dir-stat-other-tree	crates/core/syscall/src/handlers.rs	entry_rights(path, st.kind, only)	entry_rights(path, st.kind, only.and(None))	syscall-tests	lent_dir_judges_alone	-
+cwd-lent-parent-rights	crates/core/linux-abi/src/startup.rs	dir.rights) } else { mint(&dir)? };	dir.rights) } else { (mint(&dir)?.0, dir.rights) };	linux-abi-tests	cwd_authority	-
+lent-dir-open-other-tree	crates/core/syscall/src/handlers.rs	held_tree_for(path, strict, need, op, sole_judge(dir_raw)?, &mut root)	held_tree_for(path, strict, need, op, sole_judge(dir_raw)?.and(None), &mut root)	syscall-tests	lent_dir_judges_alone	-
+row-trees-mint-apart	crates/core/syscall/src/handlers.rs	        Some(p) if !p.contains(want) => match covering_tree(	        Some(p) if !p.contains(want) && false => match covering_tree(	syscall-tests	row_trees_complete_the_mint	-
+lent-dir-change-other-tree	crates/core/syscall/src/handlers.rs	CapPerms::WRITE, op, sole_judge(dir_raw)?, &mut root)	CapPerms::WRITE, op, sole_judge(dir_raw)?.and(None), &mut root)	syscall-tests	lent_dir_judges_alone	-
+shell-lends-the-stick	userspace/services/sh/src/jail.rs	[b"/fat", b"/tmp"]	[b"/fat", b"/usb"]	sh-tests	write_lent_on_volume_only	-
+protection-unread-is-absent	crates/core/config/src/lib.rs	                None => { refused |= bit; None }\n            },	                None => { refused |= bit; p.absent }\n            },	config-tests	unreadable_protection_is_not_absent	-
+protection-unread-unsaid	crates/core/config/src/lib.rs	                None => { refused |= bit; None }\n            },	                None => None,\n            },	config-tests	unreadable_protection_is_not_absent	-
+protection-head-of-word	crates/core/config/src/lib.rs	    after.is_none_or(|b| *b == b'#').then_some(&val[..end])	    let _ = after;\n    Some(&val[..end])	config-tests	unreadable_protection_is_not_absent	-
+protection-saturates	crates/core/config/src/lib.rs	v.checked_mul(10)?.checked_add(digit)	Some(v.saturating_mul(10).saturating_add(digit))	config-tests	unreadable_protection_is_not_absent	-
+stop-pin-any-number	crates/core/config/src/lib.rs	whole_u32(val).filter(|&p| p <= ESTOP_GPIO_PIN_MAX || p == ESTOP_GPIO_PIN_FAIL_CLOSED)	whole_u32(val)	config-tests	unreadable_protection_is_not_absent	-
+watchdog-without-ceiling	crates/core/config/src/lib.rs	(WATCHDOG_MS_FLOOR..=WATCHDOG_MS_CEILING).contains(ms)	*ms >= WATCHDOG_MS_FLOOR	config-tests	unreadable_protection_is_not_absent	-
+net-mask-any	crates/core/config/src/lib.rs	whole_ip(val).filter(|m| m.leading_ones() + m.trailing_zeros() == 32)	whole_ip(val)	config-tests	unreadable_protection_is_not_absent	-
+protection-set-unchecked	crates/core/config/src/lib.rs	protection(key).is_none_or(|(_, p)| (p.read)(val).is_some())	protection(key).is_none_or(|(_, p)| (p.read)(val).is_some() || true)	config-tests	unreadable_protection_is_not_absent	-
+protection-line-dropped	crates/core/config/src/lib.rs	                LOST_LINES.fetch_or(bit, Ordering::Relaxed);\n		config-tests	lost_protection_line_is_said	-
+protection-line-cut	crates/core/config/src/lib.rs	if raw.len() > MAX_VAL && protection(named).is_some() {	if false && protection(named).is_some() {	config-tests	lost_protection_line_is_said	-
+protection-line-without-value	crates/core/config/src/lib.rs	(!has_value || first.len() != named.len())	(has_value && first.len() != named.len())	config-tests	lost_protection_line_is_said	-
+rejected-file-lost-nothing	crates/core/config/src/signed.rs	                crate::REFUSED.store(crate::named_in(ini_bytes), Ordering::Release);\n		config-tests	rejected_file_names_lost_protections	-
+boot-goes-on-unprotected	kernel/src/boot/config_auth.rs	    latch_for_refused_settings();\n		config-tests	boot_starts_latched_without_protection	-
+boot-names-no-key	kernel/src/boot/config_auth.rs	cfg_protection_names(refused) {	cfg_protection_names(0) {	config-tests	boot_starts_latched_without_protection	-
+unwatched-pin-goes-on	kernel/src/boot/config_auth.rs	        latch_for_lost_protection(azos_actuation::estop::STOP_SETTING_PIN_UNREAD);\n		config-tests	boot_starts_latched_without_protection	-
+refused-topology-goes-on	kernel/src/boot/safety_authority.rs	if set_refused && super::topology::read_topo_floor() >= 1 {	if false && super::topology::read_topo_floor() >= 1 {	config-tests	boot_starts_latched_without_protection	-
+unread-pin-goes-on	crates/drivers/kill-switch/src/lib.rs	                stop_for_unread_pin(pin);\n		config-tests	boot_starts_latched_without_protection	-
+tick-rate-blank-unread	crates/core/config/src/lib.rs	for &b in s.trim_ascii_start() {	for &b in s {	config-tests	unreadable_protection_is_not_absent	-
+network-keys-latch-every-build	crates/core/config/src/lib.rs	!network_stop && BY_NETWORK.contains(&p.key)	false && BY_NETWORK.contains(&p.key)	config-tests	network_keys_latch_network_stop	-
+network-stop-goes-on	crates/core/config/src/lib.rs	!network_stop && BY_NETWORK.contains(&p.key)	BY_NETWORK.contains(&p.key)	config-tests	network_keys_latch_network_stop	-
+protection-later-equals	crates/core/config/src/lib.rs	(!has_value || first.len() != named.len())	!has_value	config-tests	lost_protection_line_is_said	-
+protection-comment-cuts	crates/core/config/src/lib.rs	word(raw).filter(|w| w.len() <= MAX_VAL)	word(raw).filter(|_| false)	config-tests	long_comment_keeps_protection	-
+byte-order-mark-in-key	crates/core/config/src/lib.rs	if data.starts_with(b"\\xEF\\xBB\\xBF") { 3 } else { 0 }	0	config-tests	long_comment_keeps_protection	-
+no-release-unsaid	kernel/src/boot/safety_authority.rs	if !releasable && azos_actuation::estop::estop_is_active() {	if false && azos_actuation::estop::estop_is_active() {	config-tests	boot_starts_latched_without_protection	-
+query-ungated	crates/core/devhost/src/net_host.rs	!azos_caps::cap::degraded_active() && pass.admits(server)	!azos_caps::cap::degraded_active() && (pass.admits(server) || true)	syscall-tests	refused_query_sends_nothing	-
+query-uncontained	crates/core/devhost/src/net_host.rs	!azos_caps::cap::degraded_active() && pass.admits(server)	pass.admits(server)	syscall-tests	contained_query_sends_nothing	-
+query-asks-thread	crates/core/devhost/src/net_host.rs	azos_sched::group::proc_tid(self.0.tid)	self.0.tid	syscall-tests	query_asks_callers_envelope	-
+query-asks-server	crates/core/devhost/src/net_host.rs	azos_sched::group::proc_tid(self.0.tid)	azos_sched::current_task_tid()	syscall-tests	query_asks_callers_envelope	-
+query-cache-ungated	crates/net/stack/src/dns.rs	    if !may(&get_dns_server()) { return Err(Refused); }\n		net-tests	refused_asker_misses_cache	-
+query-asked-once	crates/net/stack/src/dns.rs	    if !may(&server_ip) { return Err(Refused); }\n		net-tests	query_asks_again_before_leaving	-
+query-level-kept	crates/net/stack/src/socket.rs	to == *server && egress_stands(by, level)	to == *server	net-tests	query_reaches_as_a_datagram	-
+query-server-kept	crates/net/stack/src/socket.rs	to == *server && egress_stands(by, level)	egress_stands(by, level)	net-tests	query_reaches_as_a_datagram	-
+query-recorded-twice	crates/net/stack/src/socket.rs	        self.cleared = Some((*server, level));\n        true	        let _ = level;\n        true	net-tests	query_reaches_as_a_datagram	-

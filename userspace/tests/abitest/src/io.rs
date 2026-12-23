@@ -56,17 +56,19 @@ pub(crate) fn check_paths_and_nul() {
 /// port-range handle this task does not hold answers by the ISA's port space:
 /// `NoDevice` where there is none (riscv64, aarch64: the seam answers before
 /// it looks at the handle), the handle's refusal where there is one. x86_64:
-/// a child whose row grants the POST port 0x80 (`ioport.128.1`) reads it in
-/// ring 3 (exit 0); a read of 0x84, which no range opens, kills it with #GP as
-/// its own fault (`Faulted(Access)`); so does a read of 0x80 by a child that never
+/// a child whose row grants port 0x300 (`ioport.768.1`) reads it in
+/// ring 3 (exit 0); a read of 0x304, which no range opens, kills it with #GP as
+/// its own fault (`Faulted(Access)`); so does a read of 0x300 by a child that never
 /// opened it, and one by a child that opened it, read it, and closed its
-/// capability (the revocation takes the open port back). This task's row
-/// grants no port: `ioport_open` finds nothing.
+/// capability (the revocation takes the open port back). The row also asks for
+/// 0x80, a DMA page register: no IOMMU confines what it aims, so the child holds
+/// no such capability. This task's row grants no port: `ioport_open` finds nothing.
 ///
 /// **Canaries.** Clear the bitmap's bits where `trap::iomap::fill` sets them
-/// (the polarity): `stray` reads 0x84 and exits 3. Make
+/// (the polarity): `stray` reads 0x304 and exits 3. Make
 /// `azos_syscall::ioport::ioport_cap_event` return at once (a revocation
-/// that leaves the bitmap loaded): `revoked` reads 0x80 again and exits 3.
+/// that leaves the bitmap loaded): `revoked` reads 0x300 again and exits 3.
+/// `canary=dma-ring3-window-anyway` mints 0x80: `dma-page` opens it and exits 0.
 pub(crate) fn check_ioports() {
     const E_NOENT: isize = -(sys::Status::NotFound as isize);
     const E_NODEV: isize = -(sys::Status::NoDevice as isize);
@@ -77,7 +79,7 @@ pub(crate) fn check_ioports() {
               word(sys::device::ioport_enable(sys::CapRef::from_raw(forged).expect("an IOPORT word"))),
               if has_ports { E_CAPSTALE } else { E_NODEV });
     expect_eq(b"ioport: open a range this row does not grant",
-              word(sys::device::ioport_open(0x80, 1).map(drop)), E_NOENT);
+              word(sys::device::ioport_open(0x300, 1).map(drop)), E_NOENT);
     if !has_ports {
         return;
     }
@@ -86,6 +88,7 @@ pub(crate) fn check_ioports() {
         (b"stray", azos_abi::exit_note::code::FAULT_ACCESS as isize, b"ioport: a port outside the grant faults, the child's fault (fault segv)"),
         (b"closed", azos_abi::exit_note::code::FAULT_ACCESS as isize, b"ioport: a granted port never opened faults (fault segv)"),
         (b"revoked", azos_abi::exit_note::code::FAULT_ACCESS as isize, b"ioport: a port whose capability was closed faults (fault segv)"),
+        (b"dma-page", 4, b"ioport: a DMA page register stays refused without an IOMMU"),
     ] {
         let pid = spawn_child(&[b"ioport", mode]);
         if pid <= 0 {

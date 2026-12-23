@@ -15,6 +15,7 @@ use super::harness::{serial, table_handle, UserHandle};
 use crate::spawn_handoff::plan;
 use azos_abi::cap::{ty, CapPerms};
 use azos_abi::error::Status;
+use azos_abi::fs::OpenFlags;
 use azos_abi::ushell::{Move, Role, RoleEntry};
 use azos_arch_api::PagePerms;
 use azos_caps::cap_store::{self, CapXfer};
@@ -62,7 +63,11 @@ impl crate::file_ops::FileOps for Tree {
     fn write(&self, _: i32, _: azos_abi::fs::Place, _: &[u8]) -> i64 { unreachable!() }
     fn dup(&self, _: i32) -> i64 { unreachable!() }
     fn mkdir(&self, r: &[u8], p: &[u8]) -> i64 { note(format!("mkdir {} {}", s(r), s(p))); FS_ANSWER }
-    fn unlink(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
+    fn unlink(&self, r: &[u8], p: &[u8]) -> i64 { note(format!("unlink {} {}", s(r), s(p))); FS_ANSWER }
+    fn rmdir(&self, r: &[u8], p: &[u8]) -> i64 { note(format!("rmdir {} {}", s(r), s(p))); FS_ANSWER }
+    fn rename(&self, r: &[u8], a: &[u8], b: &[u8]) -> i64 { note(format!("rename {} {} {}", s(r), s(a), s(b))); FS_ANSWER }
+    fn truncate(&self, r: &[u8], p: &[u8], _: u64) -> i64 { note(format!("truncate {} {}", s(r), s(p))); FS_ANSWER }
+    fn set_times(&self, r: &[u8], p: &[u8], _: Option<u64>, _: Option<u64>) -> i64 { note(format!("times {} {}", s(r), s(p))); FS_ANSWER }
     fn release_all(&self, _: u32) -> usize { unreachable!() }
     fn read_whole(&self, _: &[u8], _: &mut [u8]) -> usize { unreachable!() }
     fn stat_beneath(&self, r: &[u8], p: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
@@ -766,6 +771,117 @@ fn lent_only_to_declaring_row() {
     assert_eq!((trees(PARENT), trees(CHILD)), (2, 0), "nothing moved");
     assert!(spawn_with(&[lend(job, Role::Dir, CapPerms::RW.bits() as u32)], dir_row()).is_ok());
     assert_eq!(trees(CHILD), 1);
+}
+
+/// Every call that changes the tree, through the directory `d`, on `a.TXT` and (a rename's second name) `b.TXT` beneath `at`,
+/// each with its answer.
+fn changes(page: *mut u8, d: u64, at: &str) -> Vec<(&'static str, i64)> {
+    use azos_abi::invoke::UNLINK_DIR;
+    let a = name(page, format!("{at}a.TXT\0").as_bytes());
+    let to = format!("{at}b.TXT\0");
+    unsafe { core::ptr::copy_nonoverlapping(to.as_ptr(), page.add(0x400), to.len()) };
+    let b = a + 0x400;
+    let mut out = vec![
+        ("mkdir", sys_mkdirat(d, a)),
+        ("unlink", sys_unlinkat(d, a, 0)),
+        ("rmdir", sys_unlinkat(d, a, UNLINK_DIR)),
+        ("rename", sys_renameat(d, a, b)),
+        ("truncate", sys_truncateat(d, a, 0)),
+        ("times", sys_settimesat(d, a, 1, 1)),
+    ];
+    for flags in [OpenFlags::WRITE, OpenFlags::READ | OpenFlags::CREATE, OpenFlags::READ | OpenFlags::TRUNCATE, OpenFlags::WRITE | OpenFlags::APPEND] {
+        out.push(("open", sys_file_openat_typed(d, a, flags.bits())));
+    }
+    out
+}
+
+/// The rights a stat of `n` through `d` reports.
+fn stat_rights(page: *mut u8, d: u64, n: &[u8]) -> CapPerms {
+    use azos_abi::syscall_nr::STAT_BYTES;
+    let at = name(page, n);
+    assert_eq!(sys_statat(d, at, at + 0x800), 0, "{}", s(n));
+    let mut b = [0u8; STAT_BYTES];
+    unsafe { core::ptr::copy_nonoverlapping(page.add(0x800), b.as_mut_ptr(), STAT_BYTES) };
+    azos_abi::fs::Stat::from_bytes(&b).rights
+}
+
+/// **A directory lent read-only stays read-only, whatever else the child holds.** The child's own row grants `/` read-only and
+/// `/fat` read-write, as the tool rows do, and it is lent `/fat/JOB` with `READ`. Through that handle no call that changes the
+/// tree reaches the filesystem, a stat reports `READ`, and no wider handle is minted beneath it. The child's own root, on the
+/// same file, still writes where its row says. A directory lent with `WRITE` writes.
+#[test]
+fn lent_dir_judges_alone() {
+    let _g = serial();
+    let _u = Uninstall;
+    let page = scene();
+    if !ON {
+        return;
+    }
+    let fat = grant(PARENT, "/fat", CapPerms::RW);
+    let job = sub(page, fat, b"JOB\0", CapPerms::READ) as u64;
+    let roles = spawn_with(&[lend(job, Role::Dir, CapPerms::READ.bits() as u32)], dir_row()).expect("lent");
+    let lent = azos_abi::ushell::role_entry(&roles, Role::Dir).expect("the role").handle as u64;
+    azos_sched::set_current_task_tid(CHILD);
+    let root = grant(CHILD, "/", CapPerms::READ);
+    let own = grant(CHILD, "/fat", CapPerms::RW);
+    let _ = calls();
+
+    for (op, r) in changes(page, lent, "") {
+        let want = if op == "open" { ecapperms() } else { Status::Denied.to_syscall_ret() };
+        assert_eq!(r, want, "{op} through a directory lent read-only");
+    }
+    assert_eq!(calls(), Vec::<String>::new(), "a refused change reached the filesystem");
+    assert_eq!(open(page, lent, b"a.TXT\0"), FS_ANSWER, "it reads");
+    assert_eq!(stat_rights(page, lent, b"a.TXT\0"), CapPerms::READ);
+    assert_eq!(stat_rights(page, lent, b".\0"), CapPerms::READ);
+    for want in [CapPerms::WRITE, CapPerms::RW] {
+        assert_eq!(sub(page, lent, b"D\0", want), ecapperms(), "no wider handle comes out of it");
+    }
+    let inner = sub(page, lent, b"D\0", CapPerms::READ) as u64;
+    assert!(changes(page, inner, "").iter().all(|&(_, r)| r < 0 && r != FS_ANSWER), "nor out of one minted from it");
+
+    for (d, at) in [(root, "fat/JOB/"), (own, "JOB/")] {
+        for (op, r) in changes(page, d, at) {
+            assert_eq!(r, FS_ANSWER, "{op} through the row's own directory");
+        }
+    }
+    assert_eq!(stat_rights(page, root, b"fat/JOB/a.TXT\0"), CapPerms::RW);
+
+    azos_sched::set_current_task_tid(PARENT);
+    let rw = sub(page, fat, b"JOB\0", CapPerms::RW) as u64;
+    for (op, r) in changes(page, rw, "") {
+        assert_eq!(r, FS_ANSWER, "{op} through a directory minted with WRITE");
+    }
+}
+
+/// **The directories of one row complete each other at the mint.** The row grants `/` read-only and `/fat` read-write, as the
+/// shell's: a read-write handle on `/fat/JOB` or on `/fat` asked through the root is minted, and it is `/fat`'s child, so a revoke of
+/// `/fat` ends it and one of the root does not. Where no write tree covers the name, and in the installer's subtree, it is refused.
+#[test]
+fn row_trees_complete_the_mint() {
+    let _g = serial();
+    let _u = Uninstall;
+    let page = scene();
+    if !ON {
+        return;
+    }
+    let root = grant(PARENT, "/", CapPerms::READ);
+    let fat = grant(PARENT, "/fat", CapPerms::RW);
+    let _ = grant(PARENT, "/mnt", CapPerms::READ);
+    let job = sub(page, root, b"fat/JOB\0", CapPerms::RW);
+    let vol = sub(page, root, b"fat\0", CapPerms::RW);
+    assert!(job > 0 && vol > 0, "{job} {vol}");
+    assert_eq!(perms_of(PARENT, job as u64), Some(CapPerms::RW));
+    assert!(changes(page, job as u64, "").iter().all(|&(_, r)| r == FS_ANSWER));
+    for n in [&b"mnt/D\0"[..], b"D\0"] {
+        assert_eq!(sub(page, root, n, CapPerms::RW), ecapperms(), "{}", s(n));
+    }
+    assert_eq!(sub(page, root, b"fat/PKG\0", CapPerms::RW) == ecapperms(), azos_limits::FS_PKG_DIR_RESERVED);
+
+    let _ = cap_store::revoke_derived(PARENT, table_handle(PARENT, root)).expect("revoke");
+    assert_eq!(open(page, job as u64, b"X.TXT\0"), FS_ANSWER, "not the root's child");
+    let _ = cap_store::revoke_derived(PARENT, table_handle(PARENT, fat)).expect("revoke");
+    assert_eq!(open(page, job as u64, b"X.TXT\0"), Status::CapStale.to_syscall_ret(), "the write tree's child");
 }
 
 /// **The read-only root does not reach another row's scratch.** With each

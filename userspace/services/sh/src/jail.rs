@@ -31,6 +31,15 @@ impl JailError {
     }
 }
 
+/// The places where the shell asks for `WRITE` to lend a directory: the volume and the scratch. The stick is the shell's alone to
+/// change, by a redirection.
+const LENT_FOR_WRITE: [&[u8]; 2] = [b"/fat", b"/tmp"];
+
+/// May the shell ask for `WRITE` on `dir`, an absolute path, to lend it? The kernel still decides what the shell's own row covers.
+pub fn lends_write(dir: &[u8]) -> bool {
+    LENT_FOR_WRITE.iter().any(|&at| dir.strip_prefix(at).is_some_and(|rest| rest.is_empty() || rest[0] == b'/'))
+}
+
 /// Word 0 is `jail` and is not inspected here. Rights start at `READ`; `-w` adds `WRITE`.
 /// Canary `jail-writable-canary`: always both.
 pub fn split<'a>(words: &[&'a [u8]]) -> Result<Jail<'a>, JailError> {

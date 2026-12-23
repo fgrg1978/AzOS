@@ -73,14 +73,14 @@ class Ready(unittest.TestCase):
             old = Path(d, "build/disk-x86_64-relibc.img.pristine")  # out-dir-lint: ok
             old.touch()
             env = {**os.environ, "AZOS_OUT": d, "CI_LOG_DIR": f"{d}/logs", "CALLS": str(calls), "MAKE_FAILS": fails,
-                   "PRIMARY_CONFIG": "rv.config", "AARCH64_CONFIG": "arm.config", "GATE_LX_DEFC_X86": "x86-cell"}
+                   "PRIMARY_CONFIG": "rv.config", "AARCH64_CONFIG": "arm.config", "GATE_LX_DEFC_X86": "x86-cell", "GATE_CELLS": "/cells"}
             run = subprocess.run(["bash", "-c", f'set -u\n{self.lib}\nrelibc_ready {isa}; echo "$RELIBC_STATE"'],
                                  env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             return run.stdout.strip(), calls.read_text().replace(d, "OUT"), old.exists()
 
     def test_the_hello_is_built_from_the_gates_cell(self):
         for isa, cell in (("rv", "RELIBC_KCONFIG_riscv64=rv.config"), ("arm", "RELIBC_KCONFIG_aarch64=arm.config"),
-                          ("x86", "X86_64_KCONFIG=OUT/build/x86_64-x86-cell.config")):
+                          ("x86", "X86_64_DEFCONFIG=/cells/x86-cell.config X86_64_KCONFIG=OUT/build/x86_64-x86-cell.config")):
             state, calls, _ = self.ready(isa)
             self.assertEqual(state, "yes")
             (one,) = [x for x in calls.splitlines() if "relibc-one" in x]

@@ -279,7 +279,7 @@ pub fn rm<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
             Err(e) => {
                 let why: &[u8] = match e {
                     Error::IsDir => b"is a directory (use -r, or rmdir)",
-                    Error::Denied => b"refusing to remove the root directory",
+                    Error::Denied if abs(h, o).is_ok_and(|p| p.is_root()) => b"refusing to remove the root directory",
                     e => e.text(),
                 };
                 say(h, b"rm", o, why);

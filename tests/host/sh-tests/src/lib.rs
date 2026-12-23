@@ -546,6 +546,17 @@ mod jails {
         assert_eq!(split(&w(&["jail", "-x", "d", "ls"])), Err(JailError::BadOption));
     }
 
+    /// **The shell lends write on the volume and the scratch, and nowhere else.** The stick keeps one writer, the shell.
+    #[test]
+    fn write_lent_on_volume_only() {
+        for dir in ["/fat", "/fat/job", "/fat/a/b", "/tmp/SH", "/tmp"] {
+            assert!(crate::jail::lends_write(dir.as_bytes()), "{dir}");
+        }
+        for dir in ["/usb", "/usb/fat", "/", "/fatx", "/ext4/fat", "fat", ""] {
+            assert!(!crate::jail::lends_write(dir.as_bytes()), "{dir}");
+        }
+    }
+
     /// The directory travels as `Role::Dir`. The lend list holds that role with the handle the shell minted, beside the console, and passes `SpawnReq::check_shape`.
     #[test]
     fn jail_lends_the_dir_role() {

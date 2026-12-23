@@ -150,6 +150,7 @@ impl Wire for NtpStatus {
 pub trait Net {
     /// Address of `query`'s name: cache, then the DHCP server. `BAD_ARGUMENT` for a family other than [`FAMILY_V4`] or [`FAMILY_V6`], or a name that is not text.
     /// `NO_RESOURCE` when that family has no address (timeout, a server error, or another name). At most eight aliases, and only records of the name asked. Needs `READ`.
+    /// `DENIED` too while contained, or when the caller's egress envelope does not reach the name server.
     #[idempotent]
     fn resolve(&self, query: Query) -> Out<Address>;
     /// How the SNTP client stands. Needs `READ`.

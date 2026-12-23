@@ -566,7 +566,7 @@ is the kernel's ceiling: a file system may hold shorter names only.
 There is no op by absolute path; a POSIX layer resolves its paths against the
 directories it holds in ring 3 (`libsys::fs::beneath_root`). The `*at` ops that
 change the tree also need a held tree with `WRITE` that covers the entry and
-whose caveats (an op mask, a quota) admit the op. The retired domain path ops
+whose caveats (an op mask, a quota) admit the op; a minted or lent directory has to be that tree itself. The retired domain path ops
 (`DOMAIN_STAT` ... `DOMAIN_TRUNCATE`) are in `RETIRED_OPS` and answer
 `Unsupported`, as every retired op does. The
 same op numbers are the `Node` and `Dir` IDL interfaces

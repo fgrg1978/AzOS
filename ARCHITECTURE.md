@@ -47,7 +47,7 @@ Source: `kernel/src/main.rs`, `arch/facade/src/lib.rs`,
 | 1 | The ISA entry asm (`boot.S`) sets up the boot stack and calls `kernel_main` | `kernel/src/entry/<isa>/asm/boot.S`, `kernel/src/main.rs` |
 | 2 | `boot::early_main` runs the common early steps in one order for every ISA and calls an `ArchEntry` hook where the ISAs differ | `kernel/src/boot/early.rs`, `arch/api/src/contract.rs` |
 | 3 | Boot install steps run in order, one module per subsystem | `kernel/src/boot/` |
-| 4 | The signed topology is verified, admitted and published; it is immutable afterwards | `kernel/src/boot/topology.rs`, `crates/core/topology` |
+| 4 | The topology (the signed files, once verified, or the one built into the image, by Kconfig) is admitted and published; it is immutable afterwards | `kernel/src/boot/topology.rs`, `crates/core/topology` |
 | 5 | Secondary CPUs start and the scheduler starts | `kernel/src/entry/<isa>/smp.rs`, `kernel/src/boot/smp.rs`, `crates/core/sched` |
 | 6 | Kernel tasks start; the kernel starts the component manager, which starts and supervises the other startable rows of the topology | `kernel/src/tasks/`, `kernel/src/boot/launch.rs`, `userspace/services/compmgr` |
 
@@ -64,9 +64,10 @@ Each section: what the part is, where it lives, and the document to read next.
 
 ### Capabilities
 
-A capability is a `u32` handle in a per-task table: type tag, permission bits,
-generation, slot. Kinds: `Endpoint`, `MemObj`, `Queue`, `Port`, `Domain`,
-`Node`, `Device`, `Log`, `Thread`. Handles are derived (narrowed), moved, shared and
+A capability is a slot in a per-task table, which holds its rights. A task names
+it by a handle, one register word (`HandleWord`): type tag, generation, slot
+index. Kinds: `Endpoint`, `MemObj`, `Queue`, `Port`, `Domain`, `Node`, `Device`,
+`Log`, `Thread`, `Net`. Handles are derived (narrowed), moved, shared and
 revoked. A topology row is the authority a task starts with.
 
 - Source: `crates/core/abi/src/cap.rs` (wire format), `crates/core/caps/src/cap.rs`
@@ -139,7 +140,8 @@ tests run the same code.
 The ABI speaks nanoseconds; the hardware counter ticks at a board-specific
 frequency, and the kernel and ring 3 convert with the same functions
 (`ns_to_ticks_ceil` rounds up, so a deadline is never reached early).
-`SYS_SLEEP_UNTIL` takes an absolute deadline. The vDSO page lets ring 3 read the
+`SYS_SLEEP_UNTIL` takes an absolute deadline or, with `SLEEP_RELATIVE`, a
+duration from now. The vDSO page lets ring 3 read the
 clock without a trap.
 
 - Source: `crates/core/abi/src/time.rs`, `crates/core/mm/src/vdso.rs`,
@@ -257,7 +259,8 @@ A whole-system update is one signed manifest, one slot, one switch (`ota`):
 A/B slot management, a rollback floor (optionally held in a TPM NV index) and
 Ed25519 verification. Signed application packages are verified, admitted
 against the device's hardware class and ABI, and installed as a recorded
-effect. A signed kernel livepatch redirects non-sleeping functions, bounded by
+effect; installing one on a device is not available in this release, because the
+images carry no package volume. A signed kernel livepatch redirects non-sleeping functions, bounded by
 QSBR.
 
 - Source: `crates/core/ota`, `crates/core/pkg`, `userspace/services/{pkgd,pkg}`,
@@ -335,7 +338,7 @@ userspace builds, image creation, QEMU runs, checks and lints. Outputs go to
 A hypervisor core admits guests declared in the signed topology and owns VM
 objects, guest memory and the vCPU loop. It posts device accesses to a ring-3
 monitor (`vmmd`). The ISA-specific primitives (RISC-V H extension, ARM EL2, AMD
-SVM) sit behind `azos_arch_api::Hypervisor` and live in the `hv` module of each arch
+SVM, Intel VMX) sit behind `azos_arch_api::Hypervisor` and live in the `hv` module of each arch
 crate's `ext/`.
 
 - Source: `crates/core/hv`, `userspace/services/vmmd`,
@@ -369,7 +372,8 @@ Source: `crates/domains/robot/`, `crates/lib/control/`, `crates/drivers/rc-esc/`
 
 `micro/` is a second kernel for parts without an MMU: riscv32imac, M-mode,
 protection by PMP region domains. It reads the same signed topology and speaks
-the same capability and IPC ABI, and it depends on the main kernel's pure
+a subset of the capability and IPC ABI: IPC has the register form only, and a
+call with a message descriptor answers `Unsupported`. It depends on the main kernel's pure
 crates (`azos_abi`, `azos_topology`, `azos_limits`, `azos_sched_core`). Tasks are
 static rows of the topology; there is no fork and no exec.
 

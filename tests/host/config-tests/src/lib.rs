@@ -657,16 +657,168 @@ pub(crate) mod tests {
         assert!(azos_config::cfg_value_admitted(b"pid_kp", b"0"));
     }
 
+    /// Each key a stop depends on, values it takes with what they are, and values it does not.
+    const PROTECTIONS: [(&str, &[(&str, u32)], &[&str]); 7] = [
+        ("estop_gpio_pin", &[("9", 9), ("0", 0), ("63", 63), ("255", 255), (" 9", 9), ("9 # the red one", 9), ("009", 9)],
+         &["", "x", "9x", "64", "254", "256", "-9", "0x9", "9 5", "9.0", "99999999999", "#9", "none"]),
+        ("watchdog_ms", &[("100", 100), ("60000", 60_000)], &["", "99", "50", "0", "60001", "4294967296", "99999999999", "250ms", "fast"]),
+        ("net_ip", &[("10.0.0.7", 0x0A00_0007), ("10.0.0.7 # bench", 0x0A00_0007)], &["", "10.0.0", "10.0.0.256", "10.0.0.7x", "10.0.0.7.1", "robot"]),
+        ("net_mask", &[("255.255.0.0", 0xFFFF_0000), ("255.255.255.255", u32::MAX)], &["", "255.0.255.0", "0.0.0.255", "24", "/24"]),
+        ("net_gateway", &[("10.0.0.1", 0x0A00_0001)], &["", "10.0.0.", "gw"]),
+        ("dhcp", &[("0", 0), ("1", 1)], &["", "2", "yes", "on"]),
+        ("sched_hz", &[("50", 50)], &["", "fast", "50Hz", "99999999999"]),
+    ];
+
+    fn in_force(key: &str) -> Option<u32> {
+        use azos_config::*;
+        let to = match key {
+            "estop_gpio_pin" => &CFG_ESTOP_GPIO_PIN,
+            "watchdog_ms" => &CFG_WATCHDOG_MS,
+            "net_ip" => &CFG_NET_IP,
+            "net_mask" => &CFG_NET_MASK,
+            "net_gateway" => &CFG_NET_GATEWAY,
+            "dhcp" => &CFG_NET_DHCP,
+            _ => return None,
+        };
+        Some(to.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn refused() -> Vec<&'static str> {
+        azos_config::cfg_protection_names(azos_config::cfg_protections_refused()).collect()
+    }
+
+    /// Mutants `protection-unread-is-absent`, `protection-unread-unsaid`, `protection-head-of-word`, `protection-saturates`, `stop-pin-any-number`, `watchdog-without-ceiling`, `net-mask-any`, `protection-set-unchecked`.
     #[test]
-    fn apply_refuses_low_watchdog() {
+    fn unreadable_protection_is_not_absent() {
         let _g = fresh();
-        cfg_load(b"watchdog_ms=50\n").unwrap();
+        for (key, good, bad) in PROTECTIONS {
+            for (val, is) in good {
+                cfg_load(format!("{key}={val}\n").as_bytes()).unwrap();
+                cfg_apply();
+                assert!(in_force(key).is_none_or(|v| v == *is), "{key}={val}: {:?}", in_force(key));
+                assert!(refused().is_empty(), "{key}={val} was refused");
+                assert!(cfg_set(key.as_bytes(), val.as_bytes()), "{key}={val} was not set");
+            }
+            let kept = in_force(key);
+            for val in bad {
+                cfg_load(format!("{key}={val}\n").as_bytes()).unwrap();
+                cfg_apply();
+                assert_eq!(in_force(key), kept, "{key}={val} moved the value in force");
+                assert_eq!(refused(), [key], "{key}={val}");
+                assert!(!cfg_set(key.as_bytes(), val.as_bytes()), "{key}={val} was set");
+            }
+            cfg_load(b"").unwrap();
+            cfg_apply();
+            assert!(refused().is_empty(), "{key} absent was refused");
+        }
+        assert_eq!((in_force("estop_gpio_pin"), in_force("watchdog_ms")), (Some(255), Some(azos_config::WATCHDOG_MS_DEFAULT)));
+        azos_config::cfg_defaults();
         cfg_apply();
-        assert_eq!(azos_config::CFG_WATCHDOG_MS.load(std::sync::atomic::Ordering::Relaxed), azos_config::WATCHDOG_MS_DEFAULT);
-        assert_eq!(azos_config::cfg_watchdog_refused_ms(), Some(50));
-        cfg_load(b"watchdog_ms=250\n").unwrap();
+        assert!(refused().is_empty(), "the factory values are refused");
+        // The boot reads the tick rate itself: what is admitted is what it reads.
+        cfg_load(b"sched_hz= 50 # slow\n").unwrap();
         cfg_apply();
-        assert_eq!(azos_config::CFG_WATCHDOG_MS.load(std::sync::atomic::Ordering::Relaxed), 250);
-        assert_eq!(azos_config::cfg_watchdog_refused_ms(), None);
+        assert_eq!((refused().len(), cfg_get_u32(b"sched_hz", 100)), (0, 50));
+    }
+
+    /// A line the parser drops or cuts is there all the same.
+    ///
+    /// Mutants `protection-line-dropped`, `protection-line-cut`, `protection-line-without-value`, `protection-later-equals`.
+    #[test]
+    fn lost_protection_line_is_said() {
+        let _g = fresh();
+        let mut full: String = (0..MAX_ENTRIES).map(|i| format!("k{i}=1\n")).collect();
+        full.push_str("estop_gpio_pin=9\n");
+        let cut = format!("estop_gpio_pin={}9\n", "0".repeat(MAX_VAL));
+        for (file, why) in [(full.as_str(), "past the table"), (cut.as_str(), "cut"), ("estop_gpio_pin 9\n", "no ="),
+                            ("estop_gpio_pin: 9", "no =, no end of line"), ("estop_gpio_pin\r\npid_kp=2\r\n", "no value"),
+                            ("estop_gpio_pin: 9 # wired x=1\n", "a later ="), ("estop_gpio_pin 9 =\n", "= after the value"),
+                            ("\u{feff}estop_gpio_pin 9\n", "a byte-order mark")] {
+            cfg_load(file.as_bytes()).unwrap();
+            cfg_apply();
+            assert_eq!(refused(), ["estop_gpio_pin"], "{why}");
+        }
+        cfg_load(b"# estop_gpio_pin 9\nestop_gpio_pins 9\npid_kp 2\n").unwrap();
+        cfg_apply();
+        assert!(refused().is_empty());
+        assert_eq!(cfg_count(), 0, "a comment, another word and an ordinary key are skipped");
+    }
+
+    /// What an editor or a careful person adds to a good line takes nothing from it, and a bad line does not take the one after it.
+    ///
+    /// Mutants `protection-comment-cuts`, `byte-order-mark-in-key`.
+    #[test]
+    fn long_comment_keeps_protection() {
+        let _g = fresh();
+        let comment = "red mushroom button by the left front wheel, NC, wired x=1 ".repeat(2);
+        for file in [format!("estop_gpio_pin=9   # {comment}\n"), format!("estop_gpio_pin=9{}# {comment}\r\n", " ".repeat(60)),
+                     "\u{feff}estop_gpio_pin=9\n".to_string(), "estop_gpio_pin = 9\n".to_string()] {
+            cfg_load(file.as_bytes()).unwrap();
+            cfg_apply();
+            assert_eq!((in_force("estop_gpio_pin"), refused().len(), azos_config::cfg_truncated_count()), (Some(9), 0, 0), "{file}");
+        }
+        cfg_load(format!("estop_gpio_pin=9{}5\n", " ".repeat(60)).as_bytes()).unwrap();
+        cfg_apply();
+        assert_eq!(refused(), ["estop_gpio_pin"], "a second word past the cut");
+        cfg_load(b"watchdog_ms: 9 = x\nestop_gpio_pin=12\n").unwrap();
+        cfg_apply();
+        assert_eq!((in_force("estop_gpio_pin"), refused()), (Some(12), vec!["watchdog_ms"]));
+        cfg_load(b"").unwrap();
+        cfg_apply();
+    }
+
+    /// A robot whose stop does not come in by the network starts with a bad address, which is named all the same.
+    ///
+    /// Mutants `network-keys-latch-every-build`, `network-stop-goes-on`.
+    #[test]
+    fn network_keys_latch_network_stop() {
+        use azos_config::{cfg_protections_latching, cfg_protections_refused};
+        let _g = fresh();
+        let latching = |net: bool| azos_config::cfg_protection_names(cfg_protections_latching(cfg_protections_refused(), net)).collect::<Vec<_>>();
+        for key in ["net_ip", "net_mask", "net_gateway", "dhcp"] {
+            cfg_load(format!("{key}=x\n").as_bytes()).unwrap();
+            cfg_apply();
+            assert_eq!((refused(), latching(true), latching(false)), (vec![key], vec![key], vec![]));
+        }
+        cfg_load(b"estop_gpio_pin=x\nwatchdog_ms=x\nsched_hz=x\ndhcp=x\n").unwrap();
+        cfg_apply();
+        assert_eq!(latching(false), ["estop_gpio_pin", "watchdog_ms", "sched_hz"]);
+        cfg_load(b"").unwrap();
+        cfg_apply();
+        assert_eq!(cfg_protections_latching(cfg_protections_refused(), true), 0);
+    }
+
+    /// A read that gave up says nothing new: what was refused stays refused.
+    #[test]
+    fn lost_read_keeps_refusal() {
+        let _g = fresh();
+        cfg_load(b"estop_gpio_pin=x\n").unwrap();
+        cfg_apply();
+        azos_config::cfg_apply_from(|_| Err(azos_config::ReadGaveUp));
+        assert_eq!(refused(), ["estop_gpio_pin"]);
+        azos_config::cfg_apply_from(|_| Ok(None));
+        assert!(refused().is_empty());
+    }
+
+    /// The boot latches, names each key and does it before anything reads the settings; so does a pin that no kill switch reads and a refused topology.
+    ///
+    /// Mutants `boot-goes-on-unprotected`, `boot-names-no-key`, `refused-topology-goes-on`, `unread-pin-goes-on`, `unwatched-pin-goes-on`, `no-release-unsaid`.
+    #[test]
+    fn boot_starts_latched_without_protection() {
+        let code = |src: &str| src.lines().filter(|l| !l.trim_start().starts_with("//")).flat_map(str::chars).filter(|c| !c.is_whitespace()).collect::<String>();
+        let auth = code(include_str!("../../../../kernel/src/boot/config_auth.rs"));
+        assert!(auth.contains("fnlatch_for_lost_protection(detail:u32){azos_actuation::estop::estop_activate();"));
+        assert!(auth.contains("forkeyinazos_config::cfg_protection_names(refused){azos_records::kerr!("));
+        assert!(auth.contains("cfg!(any(feature=\"estop-ingress-eth\",feature=\"estop-ingress-udp\"));letlatching=azos_config::cfg_protections_latching(refused,network_stop);iflatching!=0{latch_for_lost_protection(latching);}}"));
+        let load = auth.split("fnload_signed_config()").nth(1).unwrap();
+        let latch = load.find("latch_for_refused_settings();").expect("the boot goes on");
+        assert!(latch > load.rfind("cfg_load_verified(").unwrap() && latch < load.find("providers::config_loaded()").unwrap());
+        assert!(load.contains("load(core::sync::atomic::Ordering::Relaxed)){latch_for_lost_protection(azos_actuation::estop::STOP_SETTING_PIN_UNREAD);}"));
+        let topology = code(include_str!("../../../../kernel/src/boot/safety_authority.rs"));
+        assert!(topology.contains("ifset_refused&&super::topology::read_topo_floor()>=1{super::config_auth::latch_for_lost_protection("));
+        assert!(topology.contains("letreleasable=matches!(authority,Provision::Signed(KeyPin::Installed)|Provision::Unsigned);"));
+        assert!(topology.contains("if!releasable&&azos_actuation::estop::estop_is_active(){azos_records::kerr!("), "nobody can release it, and nobody is told");
+        let switch = code(include_str!("../../../../crates/drivers/kill-switch/src/lib.rs"));
+        assert!(switch.contains("ifarmed.is_none()&&pin!=azos_actuation::estop_pin::NO_PIN{stop_for_unread_pin(pin);}"));
     }
 }

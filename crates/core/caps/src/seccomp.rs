@@ -372,7 +372,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // `argv[1]`, so the row is the union of the modes. Its topology row
     // (`ipc-endpoint-canary` builds) holds the right to start itself, which
     // `SYS_SPAWN_EX` checks: a process tree needs it, and no other native image
-    // but the shell and `vsbench` lists the call; and, on x86_64, the POST port
+    // but the shell and `vsbench` lists the call; and, on x86_64, the port
     // its `ioport` mode opens (`DEVICE_IOPORT_ENABLE`) and, in `revoked`,
     // closes again (`SYS_CAP_CLOSE`); its `receipt` mode maps its vDSO task
     // page, pledges and is refused `DOMAIN_UPTIME`. The process generator

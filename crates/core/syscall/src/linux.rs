@@ -1178,7 +1178,7 @@ fn stat_path(path: &[u8]) -> Result<lx::Stat, i64> {
         Err(e) => {
             reach(k::SYS_INVOKE);
             if lists_beneath_held(path) {
-                let rights = crate::handlers::entry_rights(path, azos_abi::fs::NodeKind::Dir);
+                let rights = crate::handlers::entry_rights(path, azos_abi::fs::NodeKind::Dir, None);
                 azos_abi::fs::Stat { size: 0, kind: azos_abi::fs::NodeKind::Dir, rights, atime: 0, mtime: 0, ctime: 0 }
             } else {
                 return Err(lx::errno_from_native(e, le::ENOENT));

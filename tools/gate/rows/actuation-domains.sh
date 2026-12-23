@@ -2036,7 +2036,7 @@ gate_rows_estop_ingress_eth_scenario() {
         case "$isa" in
             rv)  base="$ROBOT_PRIMARY_CONFIG"; disk="$AZOS_OUT/build/disk-sh.img" ;;
             arm) base="$ROBOT_AARCH64_CONFIG"; disk="$AZOS_OUT/build/disk-aarch64-sh.img" ;;
-            *)   base="$REPO_ROOT/config/defconfigs/${GATE_ROBOT_DEFC_X86}.config"; disk="$AZOS_OUT/build/disk-x86_64.img" ;;
+            *)   base="$GATE_CELLS/${GATE_ROBOT_DEFC_X86}.config"; disk="$AZOS_OUT/build/disk-x86_64.img" ;;
         esac
         { cat "$base"; printf '%s\n' CONFIG_ESTOP_INGRESS=y CONFIG_ESTOP_INGRESS_ETH=y; } >"$cfg"
         if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
@@ -2541,6 +2541,30 @@ host_job host_canary_row "motor: held wheel released canary" syscall-tests held-
 host_job host_canary_row "motor: ground hold lifted canary" syscall-tests held-reheld-canary ground_hold_lift_unheld
 host_job host_canary_row "motor: lift in containment canary" syscall-tests held-reheld-canary lift_in_containment_unheld
 host_job host_canary_row "motor: stop after unhold canary" syscall-tests held-reheld-canary stop_after_unhold_reheld
+host_job mutant_row "protection unread is absent canary" protection-unread-is-absent
+host_job mutant_row "protection unread unsaid canary" protection-unread-unsaid
+host_job mutant_row "protection head of word canary" protection-head-of-word
+host_job mutant_row "protection saturates canary" protection-saturates
+host_job mutant_row "stop pin any number canary" stop-pin-any-number
+host_job mutant_row "watchdog without ceiling canary" watchdog-without-ceiling
+host_job mutant_row "net mask any canary" net-mask-any
+host_job mutant_row "protection set unchecked canary" protection-set-unchecked
+host_job mutant_row "protection line dropped canary" protection-line-dropped
+host_job mutant_row "protection line cut canary" protection-line-cut
+host_job mutant_row "protection line without value canary" protection-line-without-value
+host_job mutant_row "rejected file lost nothing canary" rejected-file-lost-nothing
+host_job mutant_row "boot goes on unprotected canary" boot-goes-on-unprotected
+host_job mutant_row "boot names no key canary" boot-names-no-key
+host_job mutant_row "unwatched pin goes on canary" unwatched-pin-goes-on
+host_job mutant_row "refused topology goes on canary" refused-topology-goes-on
+host_job mutant_row "unread pin goes on canary" unread-pin-goes-on
+host_job mutant_row "tick rate blank unread canary" tick-rate-blank-unread
+host_job mutant_row "network keys latch every build canary" network-keys-latch-every-build
+host_job mutant_row "network stop goes on canary" network-stop-goes-on
+host_job mutant_row "protection later equals canary" protection-later-equals
+host_job mutant_row "protection comment cuts canary" protection-comment-cuts
+host_job mutant_row "byte order mark in key canary" byte-order-mark-in-key
+host_job mutant_row "no release unsaid canary" no-release-unsaid
 host_job host_canary_row "motor: held brake canary" syscall-tests held-brake-refused-canary held_wheel_takes_brake
 host_job host_canary_row "receipt: move before op canary" actuation-tests move-receipt-after-op-canary move_receipt_before_op
 } # gate rows

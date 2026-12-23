@@ -98,3 +98,22 @@ fn a_row_asking_for_a_kernel_port_is_refused_and_recorded() {
     assert!(seed_one_cap(tid, CapKind::Device, CapPerms::RW, "ioport.65535.2").is_none());
     crate::assert_recorded(records(tid), all, "the seed arm wrote no kernel-port record");
 }
+
+/// `abitest`'s child asks for one port that no DMA page register and no kernel driver holds, so the check of ring-3 port I/O
+/// can pass, and for one DMA page register, which is refused while no IOMMU confines what it aims.
+///
+/// **Canary.** `ioport-master-canary`: 0x80 is granted with no policy.
+#[cfg(feature = "ipc-endpoint-canary")]
+#[test]
+fn child_ports_free_and_refused() {
+    use crate::ioport_cap::ioport_grant_in;
+    let _g = crate::harness::serial();
+    crate::mmio_cap::set_writable_master_policy(|_| false);
+    let row = azos_topology::builder::test_rows::TEST_ROWS.iter().find(|r| r.image == b"ABICHILD.ELF").expect("the child's row");
+    let asked: Vec<_> = row.gated.iter().filter_map(|g| g.cap.target.as_str().strip_prefix("ioport.")).collect();
+    assert_eq!(asked, ["768.1", "128.1"], "the ports abichild opens");
+    let tid = fresh_tid();
+    let mints = |spec: &str| ioport_grant_in(tid, spec, CapPerms::RW, 1024, |_, _| None).is_some();
+    assert!(mints(asked[0]), "the free port");
+    assert!(!mints(asked[1]), "the DMA page register");
+}

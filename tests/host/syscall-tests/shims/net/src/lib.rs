@@ -171,6 +171,14 @@ pub fn net_poll() {
 
 static NET_POLLS: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
 
+/// Test-only: pin the stack's clock at `t` ticks (`None`: the host's clock).
+pub fn shim_pin_clock(t: Option<u64>) {
+    match t {
+        Some(t) => beh_test_drivers::clint::set_test_time(t),
+        None => beh_test_drivers::clint::clear_test_time(),
+    }
+}
+
 /// No net-poll task here: the recv/accept syscalls drain inline (N8).
 pub fn poller_running() -> bool { false }
 

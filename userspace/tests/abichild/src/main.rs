@@ -153,29 +153,27 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     sys::exit(2)
 }
 
-/// Ring-3 port I/O, x86_64 (`abitest`'s `check_ioports`). The row owns one
-/// port, POST 0x80 (`ioport.128.1` on QEMU). `granted`: open it, read it,
-/// exit 0. `stray`: open it, then read 0x84, which no range covers. #GP kills
-/// the child (139), or 3 if the read returned. `closed`: read 0x80 with
-/// nothing open. Same kill, or 3 if the read returned. `revoked`: open, read,
-/// close the capability, read again. The close takes the port back. Same
-/// kill, 3 if the second read returned, 5 if the close was refused. 4 means
-/// the open was refused. Reads only, of ports QEMU leaves empty, so a check
-/// that fails to fault changes no device.
+/// Ring-3 port I/O, x86_64 (`abitest`'s `check_ioports`). The row asks for port 0x300 (`ioport.768.1`) and for the DMA
+/// page register 0x80 (`ioport.128.1`), which the kernel does not mint. `granted`: open 0x300, read it, exit 0. `stray`:
+/// open it, then read 0x304, which no range covers. #GP kills the child (139), or 3 if the read returned. `closed`: read
+/// 0x300 with nothing open. Same kill, or 3 if the read returned. `revoked`: open, read, close the capability, read again.
+/// The close takes the port back. Same kill, 3 if the second read returned, 5 if the close was refused. 4 means the open
+/// was refused. `dma-page`: 4 when 0x80 is not among the row's capabilities, 0 when it opened, 5 on another error. Reads
+/// only, of ports QEMU leaves empty, so a check that fails to fault changes no device.
 fn ioport(which: &[u8]) -> ! {
-    const POST: u16 = 0x80;
-    const STRAY: u16 = 0x84;
+    const FREE: u16 = 0x300;
+    const STRAY: u16 = 0x304;
     match which {
         b"revoked" => {
-            let Ok(io) = sys::device::ioport_open(POST, 1) else { sys::exit(4) };
-            core::hint::black_box(io.inb(POST));
+            let Ok(io) = sys::device::ioport_open(FREE, 1) else { sys::exit(4) };
+            core::hint::black_box(io.inb(FREE));
             if sys::device::ioport_close(io).is_err() {
                 sys::exit(5);
             }
             // Range is closed. Bare `in`: the `IoPorts` went with the close.
             #[cfg(target_arch = "x86_64")]
             unsafe {
-                core::arch::asm!("in al, dx", in("dx") POST, out("al") _, options(nomem, nostack));
+                core::arch::asm!("in al, dx", in("dx") FREE, out("al") _, options(nomem, nostack));
             }
             // No port space on this arch. The open above already refused; abitest only asks on x86_64.
             #[cfg(not(target_arch = "x86_64"))]
@@ -184,8 +182,8 @@ fn ioport(which: &[u8]) -> ! {
             sys::exit(3)
         }
         b"granted" | b"stray" => {
-            let Ok(io) = sys::device::ioport_open(POST, 1) else { sys::exit(4) };
-            let port = if which == b"granted" { POST } else { STRAY };
+            let Ok(io) = sys::device::ioport_open(FREE, 1) else { sys::exit(4) };
+            let port = if which == b"granted" { FREE } else { STRAY };
             core::hint::black_box(io.inb(port));
             sys::exit(if which == b"granted" { 0 } else { 3 })
         }
@@ -193,7 +191,7 @@ fn ioport(which: &[u8]) -> ! {
             // Never opened. Bare `in`: an `IoPorts` exists only for an open range.
             #[cfg(target_arch = "x86_64")]
             unsafe {
-                core::arch::asm!("in al, dx", in("dx") POST, out("al") _, options(nomem, nostack));
+                core::arch::asm!("in al, dx", in("dx") FREE, out("al") _, options(nomem, nostack));
             }
             // No port space on this arch, so nothing to probe. abitest only asks on x86_64.
             #[cfg(not(target_arch = "x86_64"))]
@@ -201,6 +199,11 @@ fn ioport(which: &[u8]) -> ! {
             #[allow(unreachable_code, reason = "Only the x86_64 port probe reaches the exit status for a port access that returned")]
             sys::exit(3)
         }
+        b"dma-page" => sys::exit(match sys::device::ioport_open(0x80, 1) {
+            Ok(_) => 0,
+            Err(e) if e.code() as isize == sys::Status::NotFound as isize => 4,
+            Err(_) => 5,
+        }),
         _ => sys::exit(99),
     }
 }

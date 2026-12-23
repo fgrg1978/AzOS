@@ -4,6 +4,7 @@
 //! No prior signed config (floor 0 or no record) means factory defaults and a fail-closed kill switch.
 //! If a previously provisioned device loses signed authority, even by sidecar deletion,
 //! use factory defaults, latch e-stop and record durable `SAFETY_ESTOP` (`ESTOP_ACTION_CONFIG_AUTHORITY`).
+//! An accepted file whose value for the stop pin, the watchdog, the tick rate or, with a network stop in the build, the address cannot be taken starts the machine latched too (`ESTOP_ACTION_STOP_SETTING`).
 
 use azos_config::{ConfigDecision, ConfigSigCheck, DeviceFloor};
 use azos_records::kprintln;
@@ -93,14 +94,39 @@ fn latch_for_lost_authority(reason: azos_config::AuthorityLoss) {
     azos_records::kerr!("[CFG] E-STOP LATCHED: config authority lost ({}) on a device that accepted a \
                signed CONFIG.INI before — estop_is_active={}",
         reason.as_str(), azos_actuation::estop::estop_is_active() as u8);
+    record_boot_stop("config-authority", azos_actuation::estop::ESTOP_ACTION_CONFIG_AUTHORITY, reason.code());
+}
+
+fn record_boot_stop(what: &str, action: u8, detail: u32) {
     match azos_actuation::logger::log_safety_violation_durable(
-        azos_actuation::logger::SAFETY_ESTOP,
-        azos_actuation::estop::ESTOP_ACTION_CONFIG_AUTHORITY,
-        reason.code(),
+        azos_actuation::logger::SAFETY_ESTOP, action, detail,
     ) {
-        Ok(n) => azos_records::kwarn!("[CFG] config-authority stop recorded ({} record(s) flushed)", n),
-        Err(_) => azos_records::kerr!("[CFG] config-authority stop NOT recorded: the flight recorder \
-                             is unavailable — this line is the only record"),
+        Ok(n) => azos_records::kwarn!("[CFG] {} stop recorded ({} record(s) flushed)", what, n),
+        Err(_) => azos_records::kerr!("[CFG] {} stop NOT recorded: the flight recorder \
+                             is unavailable — this line is the only record", what),
+    }
+}
+
+/// The boot goes on latched: a protection somebody set is not in force. `detail` as in `ESTOP_ACTION_STOP_SETTING`.
+pub(crate) fn latch_for_lost_protection(detail: u32) {
+    azos_actuation::estop::estop_activate();
+    azos_records::kerr!("[CFG] E-STOP LATCHED: a protection that was set is not in force ({:#x})", detail);
+    record_boot_stop("lost-protection", azos_actuation::estop::ESTOP_ACTION_STOP_SETTING, detail);
+}
+
+/// Before anything else reads the settings: a value that is there and cannot be taken is not the same as none.
+fn latch_for_refused_settings() {
+    let refused = azos_config::cfg_protections_refused();
+    if refused == 0 {
+        return;
+    }
+    for key in azos_config::cfg_protection_names(refused) {
+        azos_records::kerr!("[CFG] {} REFUSED: it is set and its value cannot be read, or is out of range", key);
+    }
+    let network_stop = cfg!(any(feature = "estop-ingress-eth", feature = "estop-ingress-udp"));
+    let latching = azos_config::cfg_protections_latching(refused, network_stop);
+    if latching != 0 {
+        latch_for_lost_protection(latching);
     }
 }
 
@@ -222,12 +248,15 @@ pub(crate) fn load_signed_config() {
             latch_for_lost_authority(reason);
         }
     }
+    latch_for_refused_settings();
     super::measure::config(measured);
     azos_actuation::providers::config_loaded();
     // Warn when a configured pin has no kill-switch reader.
     #[cfg(not(feature = "kill-switch"))]
-    azos_actuation::estop_pin::report_without_kill_switch(
-        azos_config::CFG_ESTOP_GPIO_PIN.load(core::sync::atomic::Ordering::Relaxed));
+    if azos_actuation::estop_pin::report_without_kill_switch(
+        azos_config::CFG_ESTOP_GPIO_PIN.load(core::sync::atomic::Ordering::Relaxed)) {
+        latch_for_lost_protection(azos_actuation::estop::STOP_SETTING_PIN_UNREAD);
+    }
 
     if ini_read == FileRead::Absent {
         // Defaults have no signature: the kernel has no signing key.

@@ -12,19 +12,21 @@
 General-purpose operating systems decide *who you are*. AzOS also decides
 *what you may cause*: moving a motor, erasing a disk, flashing firmware,
 opening a network link. The kernel mediates each of these through a typed
-capability, checks it against a signed topology and records the decision. The target is machines where an effect cannot be undone: robots,
+capability, checks it against the topology admitted at boot and records the decision. The target is machines where an effect cannot be undone: robots,
 industrial controllers, vehicles, gateways and connected devices. The same
 tree also builds desktop and server configurations.
 
 ## Status
 
-**No stability guarantees for the ABI or the on-disk formats.**
+ABI surfaces are versioned from 1.0. A surface marked `frozen` grows only by adding; a `provisional` one may
+still change. Nothing is promised as stable before a release for users, and that includes the on-disk formats
+(see [the ABI versions](Documentation/abi.md#the-v1-freeze)).
 
 ## What is in the tree
 
 - **Typed handles.** A task acts through handles it holds. A handle names an
-  object of one of nine kinds (endpoint, memory object, queue, port, domain,
-  node, device, log, thread) and carries rights. Handles derive from a warrant tree: a
+  object of one of ten kinds (endpoint, memory object, queue, port, domain,
+  node, device, log, thread, network), and the task's table holds its rights. Handles derive from a warrant tree: a
   derived handle can be narrowed, given an expiry and a quota, and revoking a
   handle revokes what was derived from it. Refusals, derivations and
   revocations are written as decision records that name the rule.
@@ -113,7 +115,7 @@ posture):
 | General | Generic |
 | Embedded control | Robot, Industrial, Automotive, Firmware |
 | Connected devices | IoT / HMI, Wearable, Gateway |
-| Computers | Desktop, Server, MicroVM |
+| Computers | Desktop, Server, IA (intent environment), MicroVM |
 
 Kconfig is the single source of configuration. Source: `Kconfig`,
 `config/axes/Kconfig.preset`.
@@ -142,7 +144,7 @@ Host: macOS or Linux, the nightly Rust toolchain pinned by
 make defconfig     # two questions, the ISA and the domain (or make config to pick every option)
 make build         # build what .config selects: kernel, images, system volume
 make qemu          # boot what make build built, with its system volume
-make sdk           # the Rust std target for AzOS, on the three ISAs
+make sdk           # the Rust std target for AzOS, for the ISA of .config
 make check0        # cargo check per ISA + the host suites the diff reaches
 make ci            # the full gate: builds, host suites and QEMU scenarios
 make help          # every target
@@ -153,9 +155,9 @@ tools; `make build` never downloads (see
 [`Documentation/building.md`](Documentation/building.md)).
 
 `make build` prints where the kernel, the system volume and the SDK target are.
-Work in a checkout whose path has no spaces and is not inside a file-syncing
-folder: in such a path make runs `config`, `defconfig-*` and `help` only
-and refuses every goal that builds or runs. Every output (kernels, images, ELFs, cargo target directories) goes to
+Work in a checkout whose path has no spaces: in one that has them, make runs only
+the configuration goals and `help`, and refuses every goal that builds or runs.
+Keep it out of a file-syncing folder too; make does not check for that. Every output (kernels, images, ELFs, cargo target directories) goes to
 `$AZOS_OUT`, by default `~/azos-out/<checkout name>-<hash>`
 (`python3 tools/lib/out_dir.py` prints it), never into the checkout. To run a bare
 `cargo`, export `AZOS_OUT` and point `CARGO_TARGET_DIR` under it. The Makefile
@@ -218,7 +220,7 @@ time as a first-class guarantee, and components that can move between kernel and
 rewritten. Building it alone would have taken far more time than one person has.
 
 AI changes that equation. It lets me revisit the original idea, question it, and turn it into working, tested
-code, with changes reviewed by area experts and key paths compared with Linux.
+code, with changes reviewed by AI area reviewers and key paths compared with Linux.
 
 This project is that idea, finally getting its chance. Not another Unix, but a different answer to what an
 operating system should be.

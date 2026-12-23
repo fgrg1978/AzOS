@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Generated from MAINTAINERS.d/ by tools/lint/maintainers_lint.py --write-flat: do not edit.
+# Each row gives a path and the area of the system it belongs to.
+# An area is a part of the system, not a person or an account.
 userspace/services/infsrv/**	accel-ai
 userspace/lib/ml/**	accel-ai
 tests/host/gguf-tests/**	accel-ai

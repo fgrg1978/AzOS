@@ -1132,7 +1132,13 @@ SNTP client likewise sends no request and asks again at its next retry.
 Ring 3 reaches the resolver through the kernel-hosted `Net` interface
 (`azos_devif::net`, `endpoint = "net"`): `resolve` takes a name of up to 48
 bytes and a family (A or AAAA) and answers one address. It needs `READ` and
-waits for the answer, so it is not a real-time call. `TOOLBOX.ELF`'s `host` is
+waits for the answer, so it is not a real-time call. A query is egress of the
+calling process: it is admitted by the `egress` level that lets the process send
+a datagram to the name server (`socket::QueryPass`), asked before the cache is
+read and looked at again before the query leaves, and containment refuses it.
+Either refusal answers `DENIED`. The level looks at the name server's address
+only: a server on the local link or a private network may forward the name
+beyond it. `TOOLBOX.ELF`'s `host` is
 its caller, and the kernel's NTP client resolves the time server's name through
 the same function. The same interface's `ntp_status` (toolbox `ntp`) reports
 the SNTP client's state. `std::net` name lookup (`lookup_host`) answers
